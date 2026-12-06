@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -101,6 +102,17 @@ class BrokenHTTP:
 def _up(cfg, nonce="n1"):
     write_discovery(cfg, 1234, nonce)
     return {("GET", "/healthz"): lambda b: {"ok": True, "nonce": nonce}}
+
+
+def _fake_cli_clock(monkeypatch):
+    """Give `cli` alone a clock that only sleep advances, 5 s per call; libraries
+    keep the real one (filelock 4's Windows backend reads time.monotonic())."""
+    clock = {"t": 0.0}
+
+    def sleep(seconds):
+        clock["t"] += 5.0
+
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(monotonic=lambda: clock["t"], sleep=sleep))
 
 
 def test_every_maintenance_verb_reaches_its_job(cfg, capsys):
@@ -739,12 +751,7 @@ def test_down_waits_for_the_daemon_process_not_just_its_lock(cfg, monkeypatch):
 
 def test_down_reports_a_daemon_process_that_outlives_its_lock(cfg, monkeypatch, capsys):
     monkeypatch.setattr(cli, "process_exited", lambda pid: False)
-    clock = {"t": 0.0}
-
-    def stepping_monotonic():
-        clock["t"] += 5.0
-        return clock["t"]
-    monkeypatch.setattr(cli.time, "monotonic", stepping_monotonic)
+    _fake_cli_clock(monkeypatch)
     http = FakeHTTP({**_up(cfg), ("POST", "/shutdown"): lambda b: {"stopping": True}})
     assert cli.main(["down"], config=cfg, http=http) == 1
     assert f"process {os.getpid()} is still running" in capsys.readouterr().err
@@ -832,22 +839,9 @@ def test_down_times_out_when_lock_is_held(cfg, store, monkeypatch, capsys, tmp_p
     assert holder.acquire()
     http = FakeHTTP({**_up(cfg), ("POST", "/shutdown"): lambda b: {"stopping": True}})
 
-    # 3 s per monotonic() call: two full loop passes (each a real, still-Timeout
-    # acquire + sleep) and a progress line, then past the 12 s bound.
-    clock = {"t": 0.0}
-
-    def stepping_monotonic():
-        now = clock["t"]
-        clock["t"] += 3.0
-        return now
-    monkeypatch.setattr(cli.time, "monotonic", stepping_monotonic)
-
-    sleep_calls = {"n": 0}
-
-    def counting_sleep(seconds):
-        sleep_calls["n"] += 1
-
-    monkeypatch.setattr(cli.time, "sleep", counting_sleep)
+    # Passes at 0, 5 and 10 s (each a real, still-Timeout acquire), the progress
+    # line at 10 s, then past the 12 s bound.
+    _fake_cli_clock(monkeypatch)
 
     acquire_calls = {"n": 0}
     original_acquire = filelock.FileLock.acquire
@@ -867,7 +861,6 @@ def test_down_times_out_when_lock_is_held(cfg, store, monkeypatch, capsys, tmp_p
         assert "elapsed)" in err and err.isascii()
         # proves the retry loop body actually ran against the genuinely-held lock,
         # not just the "deadline already past" branch
-        assert sleep_calls["n"] >= 2
         assert acquire_calls["n"] >= 2
     finally:
         holder.release()
