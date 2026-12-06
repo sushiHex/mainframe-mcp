@@ -51,23 +51,36 @@ SCAN_BYTES = 4 * 1024 * 1024    # backward-scan block when looking for the segme
 _BOUNDARY = rb'"subtype"\s*:\s*"compact_boundary"'
 _SKIPPED_FLAGS = ("isSidechain", "isCompactSummary", "isMeta", "isVisibleInTranscriptOnly")
 _MAX_USER_TURNS = 12
-_MAX_ASSISTANT_TURNS = 40
+_MAX_FILES = 20
+_OUTCOME_CHARS = 4000
+_COMPLETED = ("end_turn", "stop_sequence")          # a message's stop_reason when its turn ended
+_EDITS = {"Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
 
 # Harness wrappers that are not user intent. NOT bare "caveat:" -- a real
 # prompt may start "Caveat:".
 _NOISE_PREFIXES = ("<local-command", "<command-", "<bash-", "<system-reminder",
-                   "<user-prompt-submit-hook", "<post-tool-use")
-# Windows path ending in an extension (drive letter not preceded by a letter, so
-# `https://` yields no path; the extension needs a letter, so `6.0.3` is not one).
-_FILE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s:*?\"<>|]+\.[0-9]*[A-Za-z][A-Za-z0-9]*(?::\d+)?")
-_DECISION_RE = re.compile(r"(?im)^.*\b(decision|decided|chose|we will|going with)\b.*$")
-_ACTION_RE = re.compile(r"(?im)^.*(act-now|\btodo\b|\[ \]|next step|action item).*$")
+                   "<user-prompt-submit-hook", "<post-tool-use", "[request interrupted by user")
 
 
 def _is_capture_tool(name) -> bool:
     """The Mainframe MCP `capture` tool under any host's server prefix (`mcp__mainframe__capture`)."""
     return "mainframe" in name and name.endswith("capture")
+
+
+def _captured(block: dict) -> bool:
+    """A capture tool_result that reports a written capture. A failure is
+    either `is_error` or, for a refused argument, an `{"error": ...}` result."""
+    content = block.get("content")
+    parts = [content] if isinstance(content, str) else \
+            [b.get("text") for b in content or [] if isinstance(b, dict) and isinstance(b.get("text"), str)]
+    return not block.get("is_error") and any('"capture_id"' in p for p in parts)
+
+
+def _segment_state() -> dict:
+    """What a segment accumulates. An agent's own capture covers everything
+    before it, so a successful one starts this over."""
+    return {"users": [], "prompts": 0, "tool_uses": 0, "files": [], "texts": {},
+            "latest": [], "outcome": [], "outcome_message": None, "unfinished": False}
 
 
 def _accounted_for(rec, through) -> bool:
@@ -126,15 +139,20 @@ def read_transcript(path, cap: int, through=frozenset()) -> tuple[list[str], boo
 
 
 def parse(lines) -> dict:
-    """Per-MESSAGE counters and bounded text: a user message counts once when it
-    is non-sidechain with a non-noise text block; an assistant message counts
-    once when it is non-sidechain with a tool_use block. A capture tool_use is
-    noticed even on a sidechain: SOME agent captured this segment. Harness
-    records are not prompts: the summary a compaction leaves (the previous
-    segment's), meta and transcript-only records. `through` is the uuid of the
+    """The main thread's segment. A user message counts as a prompt once when
+    it has a non-noise text block; an assistant message counts once when it
+    calls a tool. Harness records are not prompts: the summary a compaction
+    leaves (the previous segment's), meta and transcript-only records; nor is a
+    sidechain (a subagent's) work this segment's.
+
+    `outcome` is all the text of the latest assistant message whose turn
+    completed; `unfinished` says the agent went on working after it. Files are
+    the ones edited, from the edit tools' own inputs. A successful capture by
+    the agent restarts the segment after it. `through` is the uuid of the
     segment's last record, where the next capture of this session starts."""
-    s = {"session_id": "", "cwd": "", "git_branch": "", "users": [], "assistants": [],
-         "prompts": 0, "tool_uses": 0, "agent_captured": False, "through": ""}
+    s = {"session_id": "", "cwd": "", "git_branch": "", "agent_captured": False, "through": "",
+         **_segment_state()}
+    capture_calls = set()
     for line in lines:
         try:
             obj = json.loads(line)
@@ -143,63 +161,79 @@ def parse(lines) -> dict:
         if not isinstance(obj, dict):
             continue
         s["through"] = str(obj.get("uuid") or s["through"])
-        if obj.get("type") not in ("user", "assistant"):
-            continue
-        content = (obj.get("message") or {}).get("content")
-        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
-        blocks = [b for b in blocks if isinstance(b, dict)]
-        tools = [str(b.get("name", "")) for b in blocks if b.get("type") == "tool_use"]
-        if any(_is_capture_tool(t) for t in tools):
-            s["agent_captured"] = True
-        if any(obj.get(flag) for flag in _SKIPPED_FLAGS):
+        if obj.get("type") not in ("user", "assistant") or any(obj.get(flag) for flag in _SKIPPED_FLAGS):
             continue
         for key, src in (("session_id", "sessionId"), ("cwd", "cwd"), ("git_branch", "gitBranch")):
             s[key] = s[key] or str(obj.get(src) or "")
+        message = obj.get("message") or {}
+        content = message.get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        blocks = [b for b in blocks if isinstance(b, dict)]
         texts = [b["text"].strip() for b in blocks
                  if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip()]
         if obj["type"] == "user":
+            if any(b.get("type") == "tool_result" and b.get("tool_use_id") in capture_calls and _captured(b)
+                   for b in blocks):
+                s.update(_segment_state(), agent_captured=True)
+                continue
             texts = [t for t in texts if not t.lower().startswith(_NOISE_PREFIXES)]
             s["prompts"] += bool(texts)
             s["users"].extend(texts[:max(0, _MAX_USER_TURNS - len(s["users"]))])
-        else:
-            s["tool_uses"] += bool(tools)
-            s["assistants"].extend(texts)
-            del s["assistants"][:-_MAX_ASSISTANT_TURNS]
+            continue
+        uses = [b for b in blocks if b.get("type") == "tool_use"]
+        s["tool_uses"] += bool(uses)
+        for b in uses:
+            name, args = str(b.get("name", "")), b.get("input") or {}
+            # Only a session capture covers the segment; a decision or note saves one fact.
+            if _is_capture_tool(name) and (isinstance(args, dict) and args.get("kind") or "session") == "session":
+                capture_calls.add(b.get("id"))
+            path = args.get(_EDITS.get(name, ""), "") if isinstance(args, dict) else ""
+            if isinstance(path, str) and path and path not in s["files"] and len(s["files"]) < _MAX_FILES:
+                s["files"].append(path)
+        # A message's blocks arrive as separate records, not always adjacent,
+        # each carrying the message's id and final stop_reason.
+        mid = message.get("id") or obj.get("uuid")
+        own = s["texts"].setdefault(mid, [])
+        own.extend(texts)
+        s["latest"] = list(own) or s["latest"]
+        if message.get("stop_reason") in _COMPLETED and own:
+            s.update(outcome=list(own), outcome_message=mid, unfinished=False)
+        elif mid != s["outcome_message"]:
+            s["unfinished"] = True
     return s
 
 
-def _collect(pattern, text: str, cap: int) -> list[str]:
-    seen, out = set(), []
-    for m in pattern.finditer(text):
-        item = m.group(0).strip()[:300]
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-            if len(out) >= cap:
-                break
-    return out
+def _bounded(text: str, limit: int = _OUTCOME_CHARS) -> str:
+    """`text`, cut at the last paragraph (else line) break that keeps it within `limit`."""
+    if len(text) <= limit:
+        return text
+    for sep in ("\n\n", "\n"):
+        cut = text.rfind(sep, limit // 2, limit)
+        if cut != -1:
+            break
+    else:
+        cut = limit
+    return text[:cut].rstrip() + "\n\n[...]"
 
 
-def extract(parsed: dict) -> tuple[str, str, bool]:
-    """(title, markdown sections, found_signal). Decisions and actions come from
-    the agent's own text only: user turns also carry injected checklists."""
-    users, assistants = parsed["users"], parsed["assistants"]
-    assistant_text = "\n".join(assistants)
-    title = (users[0].splitlines()[0].strip()[:80] if users else "") or "session"
-    sections, found = [], False
-    summary = ([f"Task: {users[0][:600]}"] if users else []) + \
-              ([f"Outcome: {assistants[-1][:600]}"] if assistants else [])
+def extract(parsed: dict) -> tuple[str, str]:
+    """(title, markdown sections). The title is the segment's first prompt,
+    else the first line of its outcome."""
+    users, outcome = parsed["users"], "\n\n".join(parsed["outcome"] or parsed["latest"])
+    sections = []
+    summary = [f"Task: {users[0][:600]}"] if users else []
+    if outcome:
+        label = ("Outcome" if parsed["outcome"] and not parsed["unfinished"] else
+                 "Outcome (last completed response; segment unfinished)" if parsed["outcome"] else
+                 "Outcome (segment unfinished)")
+        summary.append(f"{label}: {_bounded(outcome)}")
     if summary:
         sections.append("## Summary\n" + "\n\n".join(summary))
-    for heading, items in (("Decisions", _collect(_DECISION_RE, assistant_text, 8)),
-                           ("Action items (ACT-NOW)", _collect(_ACTION_RE, assistant_text, 10))):
-        if items:
-            found = True
-            sections.append(f"## {heading}\n" + "\n".join(f"- {i}" for i in items))
-    files = _collect(_FILE_PATH_RE, assistant_text + "\n" + "\n".join(users), 20)
-    if files:
-        sections.append("## Files touched\n" + "\n".join(f"- {f}" for f in files))
-    return title, "\n\n".join(sections), found
+    if parsed["files"]:
+        sections.append("## Files touched\n" + "\n".join(f"- {f}" for f in parsed["files"]))
+    first = users[0] if users else outcome
+    title = first.splitlines()[0].strip()[:80] if first.strip() else ""
+    return title or "session", "\n\n".join(sections)
 
 
 def project_for(cwd: str, lanes: Lanes) -> str:
@@ -249,14 +283,14 @@ def capture_segment(config: dict, event: dict, now: datetime | None = None) -> d
     # The gate, in spec order; the first hit decides.
     if any(fnmatchcase(project, g) for g in cap.get("exclude_projects") or []):
         return dict(out, reason="excluded project")
-    title, body, found = extract(parsed)
+    title, body = extract(parsed)
     bar = 2 if event.get("reason") == "prompt_input_exit" else int(cap["min_prompts"])
-    if not bounded and parsed["prompts"] < bar and not parsed["tool_uses"] and not found:
-        return dict(out, reason=f"low signal: {parsed['prompts']} prompts, no tool use, no decisions")
+    if not bounded and parsed["prompts"] < bar and not parsed["tool_uses"]:
+        covered = parsed["agent_captured"] and not parsed["prompts"]
+        return dict(out, reason="the agent captured this segment itself" if covered
+                    else f"low signal: {parsed['prompts']} prompts, no tool use")
     if not body.strip():
         return dict(out, reason="nothing extractable")
-    if parsed["agent_captured"]:
-        return dict(out, reason="the agent captured this segment itself")
     today = now.strftime("%Y-%m-%d")
     full = sum(1 for _ in lanes.capture_dir(project).glob(f"{today}-*.md")) >= int(cap["daily_cap"])
     # At the daily cap the capture goes to overflow/ (neither indexed nor

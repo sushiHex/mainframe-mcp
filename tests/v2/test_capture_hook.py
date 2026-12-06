@@ -33,10 +33,22 @@ def user(text, **top):
     return _msg("user", [{"type": "text", "text": text}], **top)
 
 
-def assistant(text=None, tool=None, **top):
+def assistant(text=None, tool=None, input=None, stop=None, mid=None, **top):
+    """One assistant record. Like Claude Code's, it carries its message's id
+    and final `stop_reason`: `tool_use` when it calls a tool, else `end_turn`."""
+    tid = f"tu-{next(_UUIDS)}"
     blocks = ([{"type": "text", "text": text}] if text else []) + \
-             ([{"type": "tool_use", "name": tool, "input": {}}] if tool else [])
-    return _msg("assistant", blocks, **top)
+             ([{"type": "tool_use", "id": tid, "name": tool, "input": input or {}}] if tool else [])
+    rec = _msg("assistant", blocks, **top)
+    rec["message"].update(id=mid or f"msg-{next(_UUIDS)}", stop_reason=stop or ("tool_use" if tool else "end_turn"))
+    return rec
+
+
+def result(call, text='{"capture_id": "c1"}', is_error=None, **top):
+    """The user record answering `call`'s tool_use."""
+    tid = call["message"]["content"][-1]["id"]
+    return _msg("user", [{"type": "tool_result", "tool_use_id": tid, "is_error": is_error,
+                          "content": [{"type": "text", "text": text}]}], **top)
 
 
 def transcript(tmp_path, entries, name="t.jsonl"):
@@ -51,9 +63,11 @@ def event(tmp_path, entries, cwd, reason="other", session_id=SID):
             "cwd": cwd, "reason": reason, "hook_event_name": "SessionEnd"}
 
 
-REAL = [user("Port the hook to v2"), assistant("Reading.", tool="Read"),
-        user("Go ahead"), assistant("Decided: write through write_capture. TODO: wire the shim.\n"
-                                    "Edited C:/x/repos/proj/src/mainframe/adapters/session_end.py")]
+EDITED = "C:/x/repos/proj/src/mainframe/adapters/session_end.py"
+REAL = [user("Port the hook to v2"), assistant("Reading C:/x/repos/proj/README.md.", tool="Read",
+                                               input={"file_path": "C:/x/repos/proj/README.md"}),
+        user("Go ahead"), assistant(tool="Edit", input={"file_path": EDITED}),
+        assistant("Decided: write through write_capture. TODO: wire the shim.")]
 
 
 @pytest.fixture
@@ -74,9 +88,10 @@ def test_real_session_is_written_in_v2_shape_with_hook_provenance(cfg, repo, tmp
     # exactly ONE frontmatter block: the body is sections only (the v1 port nested a second one)
     assert "---" not in body and text.count("---\n") == 2
     assert body.startswith("# Session 2026-10-14 — Port the hook to v2\n\n## Summary\nTask: Port the hook")
-    assert "## Decisions\n- Decided: write through write_capture." in body
-    assert "## Action items (ACT-NOW)\n- Decided: write through" in body        # the TODO line
-    assert "## Files touched\n- C:/x/repos/proj/src/mainframe/adapters/session_end.py" in body
+    assert "Outcome: Decided: write through write_capture. TODO: wire the shim." in body
+    # no keyword-matched sections; files are the ones edited, not the ones mentioned or read
+    assert "## Decisions" not in body and "## Action items" not in body
+    assert body.rstrip().endswith(f"## Files touched\n- {EDITED}") and "README" not in body.split("## Files touched")[1]
     ev = EventStore(tmp_path / "mainframe" / "events.db").recent(1)[0]
     assert ev["kind"] == "capture.written" and ev["project"] == "proj" and ev["detail"]["captured_by"] == "hook"
 
@@ -91,11 +106,10 @@ def test_low_signal_acceptance_junk_is_skipped_and_each_signal_alone_passes(cfg,
     # one prompt but a tool use
     tool = [user("a"), assistant("b", tool="Bash")]
     assert se.capture_segment(cfg, event(tmp_path, tool, str(repo), session_id="s2"), now=NOW)["decision"] == "written"
-    # one prompt but a decision in the agent's text (a user-turn checklist does not count)
+    # a decision keyword is not a signal: only prompts and tool use count
     dec = [user("- [ ] do it"), assistant("We decided to go with X.")]
-    assert se.capture_segment(cfg, event(tmp_path, dec, str(repo), session_id="s3"), now=NOW)["decision"] == "written"
-    chk = [user("- [ ] do it"), assistant("ok")]
-    assert "low signal" in se.capture_segment(cfg, event(tmp_path, chk, str(repo), session_id="s4"), now=NOW)["reason"]
+    r = se.capture_segment(cfg, event(tmp_path, dec, str(repo), session_id="s3"), now=NOW)
+    assert r["reason"] == "low signal: 1 prompts, no tool use"
 
 
 def test_min_prompts_is_read_from_config_and_prompt_input_exit_lowers_it(cfg, repo, tmp_path):
@@ -111,7 +125,7 @@ def test_noise_and_sidechain_turns_do_not_count(cfg, repo, tmp_path):
          user("real", isSidechain=True), assistant("sub", tool="Bash", isSidechain=True),
          user("only prompt"), assistant("done")]
     r = se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)
-    assert r["reason"] == "low signal: 1 prompts, no tool use, no decisions"
+    assert r["reason"] == "low signal: 1 prompts, no tool use"
 
 
 def test_project_from_cwd_else_adhoc_and_exclude_projects(cfg, repo, tmp_path):
@@ -125,8 +139,9 @@ def test_project_from_cwd_else_adhoc_and_exclude_projects(cfg, repo, tmp_path):
 
 
 def test_skips_when_the_agent_captured_this_session_itself(cfg, repo, tmp_path):
-    # (a) the transcript shows the Mainframe MCP capture tool, even on a sidechain
-    t = REAL + [assistant("saving", tool="mcp__mainframe__capture", isSidechain=True)]
+    # (a) a main-thread Mainframe capture that succeeded, with nothing after it
+    call = assistant("saving", tool="mcp__mainframe__capture")
+    t = REAL + [call, result(call), assistant("Saved.")]
     r = se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)
     assert r["reason"] == "the agent captured this segment itself"
     # (b) an earlier capture of this session WITHOUT `through` (the agent's own MCP capture) blocks nothing
@@ -143,6 +158,104 @@ def test_skips_when_the_agent_captured_this_session_itself(cfg, repo, tmp_path):
     # a screenshot tool named capture is not ours
     t = REAL + [assistant("shot", tool="mcp__playwright__capture")]
     assert se.capture_segment(cfg, event(tmp_path, t, str(repo), session_id="fresh"), now=NOW)["decision"] == "written"
+
+
+@pytest.mark.parametrize("answer", [
+    {"is_error": True, "text": "daemon restarting -- retry later"},          # the call failed
+    {"text": '{"error": "bad project", "guidance": "plain name"}'},          # the tool refused it
+])
+def test_a_failed_agent_capture_does_not_suppress_the_segment(cfg, repo, tmp_path, answer):
+    call = assistant("saving", tool="mcp__mainframe__capture")
+    t = REAL + [call, result(call, **answer), assistant("Could not save.")]
+    assert se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)["decision"] == "written"
+
+
+def test_a_sidechain_capture_does_not_cover_the_parent_segment(cfg, repo, tmp_path):
+    call = assistant("saving my finding", tool="mcp__mainframe__capture", isSidechain=True)
+    t = REAL + [call, result(call, isSidechain=True)]
+    assert se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)["decision"] == "written"
+
+
+def test_work_after_an_agent_capture_is_still_captured(cfg, repo, tmp_path):
+    """The capture covers what came before it, not the rest of the segment:
+    one early capture used to suppress every later hook event until a
+    compaction moved the segment start."""
+    call = assistant("saving", tool="mcp__mainframe__capture")
+    early = REAL + [call, result(call), assistant("Saved.")]
+    assert se.capture_segment(cfg, event(tmp_path, early, str(repo)), now=NOW)["decision"] == "skip"
+    t = early + [user("now the second task"), assistant(tool="Bash"), user("and finish it"),
+                 assistant("Second task done.")]
+    r = se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)
+    body = _fields_body(r)[1]
+    assert r["decision"] == "written" and "Task: now the second task" in body
+    assert "Port the hook" not in body and EDITED not in body
+
+
+def test_a_decision_or_note_capture_saves_one_fact_not_the_segment(cfg, repo, tmp_path):
+    call = assistant("saving the decision", tool="mcp__mainframe__capture", input={"kind": "decision"})
+    t = REAL + [call, result(call), assistant("Saved.")]
+    body = _fields_body(se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW))[1]
+    assert "Task: Port the hook to v2" in body
+
+
+def test_a_prompt_after_the_agents_capture_is_not_reported_as_covered(cfg, repo, tmp_path):
+    call = assistant("saving", tool="mcp__mainframe__capture")
+    t = REAL + [call, result(call), assistant("Saved."), user("one more thing")]
+    r = se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)
+    assert r["reason"] == "low signal: 1 prompts, no tool use"
+
+
+def test_an_interrupt_marker_is_not_a_prompt(cfg, repo, tmp_path):
+    t = [user("[Request interrupted by user]"), user("[Request interrupted by user for tool use]"),
+         user("the task"), assistant("ok")]
+    assert se.parse([json.dumps(e) for e in t])["users"] == ["the task"]
+
+
+def _outcome(tmp_path, cfg, repo, entries, session_id=SID):
+    r = se.capture_segment(cfg, event(tmp_path, entries, str(repo), session_id=session_id), now=NOW)
+    assert r["decision"] == "written"
+    return _fields_body(r)[1]
+
+
+def test_outcome_is_the_last_completed_response_with_all_its_text(cfg, repo, tmp_path):
+    t = [user("task"), assistant("Part one.", mid="m1", stop="tool_use"), assistant(tool="Bash", mid="m1"),
+         assistant("First paragraph.", mid="m2"), assistant("Second paragraph.", mid="m2"), user("thanks")]
+    body = _outcome(tmp_path, cfg, repo, t)
+    assert body.rstrip().endswith("Outcome: First paragraph.\n\nSecond paragraph.") and "Part one" not in body
+    # a message's records need not be adjacent: another message's record can fall between them
+    t = [user("task"), assistant(tool="Bash"), assistant("Head.", mid="m9"), assistant(tool="Read", mid="m8"),
+         assistant("Tail.", mid="m9")]
+    t[3]["message"]["stop_reason"] = "tool_use"
+    body = _outcome(tmp_path, cfg, repo, t, session_id="s2")
+    assert "Outcome: Head.\n\nTail." in body
+
+
+def test_work_after_the_last_completed_response_marks_the_segment_unfinished(cfg, repo, tmp_path):
+    t = [user("task"), assistant(tool="Bash"), assistant("Done with step one."),
+         user("next"), assistant("Let me check X", tool="Bash")]
+    body = _outcome(tmp_path, cfg, repo, t)
+    assert "Outcome (last completed response; segment unfinished): Done with step one." in body
+    assert "Let me check X" not in body
+    # no completed response at all: the latest text, still marked unfinished
+    t = [user("task"), user("go"), assistant("Let me check X", tool="Bash")]
+    body = _outcome(tmp_path, cfg, repo, t, session_id="s2")
+    assert "Outcome (segment unfinished): Let me check X" in body
+
+
+def test_a_long_outcome_is_cut_at_a_paragraph_near_4000_characters(cfg, repo, tmp_path):
+    paragraphs = [f"Paragraph {i}. " + "x" * 480 for i in range(12)]          # ~6 KB
+    body = _outcome(tmp_path, cfg, repo, [user("task"), assistant(tool="Bash"), assistant("\n\n".join(paragraphs))])
+    outcome = body.split("Outcome: ")[1].split("\n\n## ")[0].rstrip()
+    assert 3000 < len(outcome) <= 4000 + len("\n\n[...]")
+    assert outcome.endswith("x\n\n[...]") and "Paragraph 7." in outcome and "Paragraph 8." not in outcome
+
+
+def test_title_comes_from_the_outcome_when_the_segment_has_no_prompt(cfg, repo, tmp_path):
+    t = [user("first task"), assistant(tool="Bash"), assistant("Step one done.")]
+    assert se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)["decision"] == "written"
+    t += [assistant(tool="Edit", input={"file_path": EDITED}), assistant("Refactored the parser.\nDetails...")]
+    body = _outcome(tmp_path, cfg, repo, t)
+    assert body.startswith("# Session 2026-10-14 — Refactored the parser.\n")
 
 
 def test_daily_cap_diverts_to_overflow_never_drops(cfg, repo, tmp_path):
@@ -217,7 +330,7 @@ def test_task_comes_from_the_current_segment_not_the_compacted_past(cfg, repo, t
 def test_compact_summary_is_not_a_prompt(cfg, repo, tmp_path):
     t = [boundary(), user(SUMMARY, isCompactSummary=True), assistant("Understood.")]
     r = se.capture_segment(cfg, event(tmp_path, t, str(repo)), now=NOW)
-    assert r["decision"] == "skip" and r["reason"] == "low signal: 0 prompts, no tool use, no decisions"
+    assert r["decision"] == "skip" and r["reason"] == "low signal: 0 prompts, no tool use"
     assert not list((tmp_path / "mainframe" / "captures").rglob("*.md"))
 
 

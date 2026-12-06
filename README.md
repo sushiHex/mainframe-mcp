@@ -146,7 +146,7 @@ Claude Code can capture sessions automatically. A capture covers one segment of 
 }
 ```
 
-The `capture` config section gates them: `min_prompts`, `exclude_projects`, `daily_cap` (captures beyond it go to `overflow/`), `max_transcript_bytes` (a longer segment is read as its head and tail). A segment the agent already saved with the `capture` tool is skipped, and so is one already captured.
+The `capture` config section gates them: `min_prompts`, `exclude_projects`, `daily_cap` (captures beyond it go to `overflow/`), `max_transcript_bytes` (a longer segment is read as its head and tail). A segment already captured is skipped. When the agent saved its work with the `capture` tool, the hook captures only the work that came after that save. A save that failed, or one a subagent made, doesn't count. A capture records the task, the agent's last completed response (marked when work continued after it), and the files it edited.
 
 On Windows, run `mainframe install-task` once (no elevated shell needed) for a windowless daemon that starts at logon, then `mainframe up`. Set `service.prewarm: true` to load the models at start; `up` then returns once the daemon is ready, and they hold about 3.7 GB of VRAM until `mainframe reload` releases them.
 
