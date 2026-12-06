@@ -2,6 +2,8 @@ import contextlib
 import json
 from pathlib import Path
 import sys
+import time
+import types
 
 import pytest
 from starlette.testclient import TestClient
@@ -169,8 +171,8 @@ def test_query_crossing_deadline_does_not_start_another_mutation(tmp_path, cfg, 
     from mainframe.adapters import validation
     run = runner(tmp_path, cfg)
     now, mutations = [0.0], []
-    monkeypatch.setattr(validation.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(validation.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(validation, "time", types.SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: None, time=time.time))
     monkeypatch.setattr(run, "search", lambda: now.__setitem__(0, 4.0))
     monkeypatch.setattr(run, "mutation_cycle", lambda: mutations.append(True))
     monkeypatch.setattr(run, "indexed", lambda: {"index": {"rows": 2}, "daemon": {"queue_depth": 0}, "vram": {}})

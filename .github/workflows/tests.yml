@@ -9,8 +9,7 @@ on:
   pull_request:
 
 jobs:
-  # Windows too: it is the deployment platform, and a Windows-only dependency
-  # path (filelock's Windows backend reading the clock) once failed only there.
+  # Windows too: it is the deployment platform.
   suite:
     name: suite (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

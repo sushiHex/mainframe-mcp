@@ -403,16 +403,17 @@ def test_release_holds_the_lock_even_when_stop_raises(cfg, store, tmp_path, monk
         with pytest.raises(ValueError):
             d._stop()                       # dies long before it reaches the wait
         helper.start()
-        t0 = time.monotonic()
         d.release()
-        waited = time.monotonic() - t0
+        # Ordering, not a stopwatch: the writer could finish only after the
+        # probe set `unblock`. (Timing it read 0.297 s on Windows' clock tick.)
+        waited = unblock.is_set()
     finally:
         unblock.set()
         helper.join(10)
         d.release()
 
     assert probe["taken"] is False, "release() freed the lock with the writer alive"
-    assert waited >= 0.3, "release() did not wait for the writer"
+    assert waited, "release() did not wait for the writer"
     assert d.mutations._thread is None      # it returned only once the worker was gone
     replacement = Daemon(cfg, app=d.app)
     assert replacement.acquire(), "the lock must be free once the writer is gone"
