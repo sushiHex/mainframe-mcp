@@ -82,6 +82,11 @@ def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str =
            audit_model: str = "sonnet", call=None, echo=lambda line: None) -> dict:
     """{session: {"summaries": n, "runs": [per-run result]}}; see the module doc."""
     call = call or claude_call
+    # The prompt version names the prompts; the loop's source names every rule
+    # applied to the replies, so two replays compare only when both match. It
+    # is read before the first call: a checkout switched mid-run must not
+    # relabel the run.
+    loop_sha256 = hashlib.sha256(Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     out = _new_output(out)
     result = {}
     for t in map(Path, transcripts):
@@ -97,9 +102,6 @@ def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str =
             r = {"run": k, **_run(texts, session / f"run-{k}", extract_model, audit_model, call)}
             result[t.stem]["runs"].append(r)
             echo(json.dumps({"session": t.stem, **r}))
-    # The prompt version names the prompts; the loop's source names every rule
-    # applied to the replies, so two replays compare only when both match.
-    loop_sha256 = hashlib.sha256(Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     (out / "replay.json").write_text(json.dumps({"prompt_version": loop.PROMPT_VERSION, "loop_sha256": loop_sha256,
                                                  "extract_model": extract_model, "audit_model": audit_model,
                                                  "result": result}, indent=1),

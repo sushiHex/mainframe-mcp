@@ -81,6 +81,22 @@ def test_the_manifest_names_the_exact_state_machine(tmp_path):
     assert manifest["loop_sha256"] == hashlib.sha256(source_bytes).hexdigest()
 
 
+def test_the_fingerprint_is_of_the_loop_that_ran_not_of_the_file_at_the_end(tmp_path, monkeypatch):
+    """A checkout switched mid-replay must not relabel the run."""
+    t = transcript(tmp_path / "s.jsonl", ["one"])
+    before = hashlib.sha256(Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    other = tmp_path / "other_loop.py"
+    other.write_text("PROMPT_VERSION = 'something else'\n", encoding="utf-8")
+    model = Model()
+
+    def switching(*a, **kw):
+        monkeypatch.setattr(loop, "__file__", str(other))
+        return model(*a, **kw)
+    replay.replay([t], tmp_path / "out", call=switching)
+    manifest = json.loads((tmp_path / "out" / "replay.json").read_text(encoding="utf-8"))
+    assert manifest["loop_sha256"] == before
+
+
 def test_first_limits_the_summaries(tmp_path):
     t = transcript(tmp_path / "s.jsonl", TEXTS)
     result = replay.replay([t], tmp_path / "out", first=1, call=Model())
