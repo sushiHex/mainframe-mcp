@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from mainframe.adapters import capture_hook as se, cli
+from mainframe.distill import CHILD_ENV
 from mainframe.memory.frontmatter import split
 from mainframe.memory.lanes import ADHOC_PROJECT, Lanes, capture_id_of
 from mainframe.service.events import EventStore
@@ -94,6 +95,15 @@ def test_real_session_is_written_in_v2_shape_with_hook_provenance(cfg, repo, tmp
     assert body.rstrip().endswith(f"## Files touched\n- {EDITED}") and "README" not in body.split("## Files touched")[1]
     ev = EventStore(tmp_path / "mainframe" / "events.db").recent(1)[0]
     assert ev["kind"] == "capture.written" and ev["project"] == "proj" and ev["detail"]["captured_by"] == "hook"
+
+
+def test_a_distiller_child_never_captures(cfg, repo, tmp_path, monkeypatch):
+    """The distiller runs `claude -p` with this marker; a hook fired inside
+    that child must not write a capture the distiller could then read."""
+    monkeypatch.setenv(CHILD_ENV, "1")
+    r = se.capture_segment(cfg, event(tmp_path, REAL, str(repo)), now=NOW)
+    assert (r["decision"], r["reason"]) == ("skip", "distiller run")
+    assert not list(Lanes(cfg).capture_dir("proj").glob("*.md"))
 
 
 def test_low_signal_acceptance_junk_is_skipped_and_each_signal_alone_passes(cfg, repo, tmp_path):
