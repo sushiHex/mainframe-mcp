@@ -22,6 +22,8 @@ elif mode == "empty":
     print(json.dumps(dict(envelope, result="")))
 elif mode == "maxturns":
     print(json.dumps(dict(envelope, subtype="error_max_turns", result="partial")))
+elif mode == "badcost":
+    print(json.dumps(dict(envelope, result="{}", total_cost_usd="n/a")))
 elif mode == "slow":
     import time; time.sleep(5)
 else:
@@ -60,6 +62,12 @@ def test_a_failed_call_is_a_failure_never_an_empty_success(tmp_path, monkeypatch
         command, _ = fake(tmp_path, monkeypatch, mode)
         r = runner.claude_call("haiku", "p", command=command)
         assert not r["ok"] and why in r["error"] and r["text"] == ""
+
+
+def test_an_unreadable_cost_is_zero_not_a_crash(tmp_path, monkeypatch):
+    command, _ = fake(tmp_path, monkeypatch, "badcost")
+    assert runner.claude_call("haiku", "p", command=command) == {"ok": True, "text": "{}", "cost_usd": 0.0,
+                                                                  "error": ""}
 
 
 def test_a_timeout_is_a_failure(tmp_path, monkeypatch):

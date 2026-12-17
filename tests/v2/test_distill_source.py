@@ -2,6 +2,7 @@
 projects are opened, only the main thread counts, and only complete records
 are consumed, so an append in progress is read on the next pass."""
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,45 +32,57 @@ def test_main_thread_summaries_in_order_with_text_blocks_joined(tmp_path):
         rec(type="user", isCompactSummary=True, uuid="u2", timestamp="t2",
             message={"content": [{"type": "text", "text": "second"}, {"type": "text", "text": "part"}]}),
     ])
-    found, offset = source.read_summaries(p)
+    found, cursor = source.read_summaries(p)
     assert [(s.uuid, s.text) for s in found] == [("u1", "first"), ("u2", "second\npart")]
-    assert offset == p.stat().st_size
+    assert cursor.offset == p.stat().st_size and cursor.seen == {"u1", "u2"}
 
 
 def test_a_partial_last_record_is_left_for_the_next_pass(tmp_path):
     p = write(tmp_path / "s.jsonl", [summary("u1", "first")], tail=summary("u2", "second")[:25])
-    found, offset = source.read_summaries(p)
+    found, cursor = source.read_summaries(p)
     assert [s.uuid for s in found] == ["u1"]
-    assert offset == len((summary("u1", "first") + "\n").encode("utf-8"))
+    assert cursor.offset == len((summary("u1", "first") + "\n").encode("utf-8"))
     write(p, [summary("u1", "first"), summary("u2", "second")])
-    again, end = source.read_summaries(p, offset)
-    assert [s.uuid for s in again] == ["u2"] and end == p.stat().st_size
+    again, end = source.read_summaries(p, cursor)
+    assert [s.uuid for s in again] == ["u2"] and end.offset == p.stat().st_size
 
 
 def test_a_shrunk_transcript_is_reported_never_read_as_empty(tmp_path):
-    p = write(tmp_path / "s.jsonl", [summary("u1", "first")])
+    p = write(tmp_path / "s.jsonl", [summary("u1", "first"), summary("u2", "second")])
+    _, cursor = source.read_summaries(p)
+    write(p, [summary("u1", "first")])
     with pytest.raises(source.TranscriptChanged):
-        source.read_summaries(p, p.stat().st_size + 10)
+        source.read_summaries(p, cursor)
 
 
-def test_identity_is_the_first_record_and_changes_when_the_file_is_replaced(tmp_path):
-    p = write(tmp_path / "s.jsonl", [summary("u1", "first")])
-    first = source.identity(p)
-    write(p, [summary("u1", "first"), summary("u2", "more")])
-    assert source.identity(p) == first
-    write(p, [summary("u9", "another session")])
-    assert source.identity(p) != first
+def test_a_replaced_transcript_is_reported_even_when_it_is_longer(tmp_path):
+    """Same generic first record, more bytes: only the consumed bytes tell."""
+    head = rec(type="permission-mode", mode="default")
+    p = write(tmp_path / "s.jsonl", [head, summary("u1", "first")])
+    _, cursor = source.read_summaries(p)
+    write(p, [head, summary("u2", "other"), summary("u3", "another session, longer")])
+    with pytest.raises(source.TranscriptChanged):
+        source.read_summaries(p, cursor)
 
 
 def test_malformed_and_unrelated_lines_are_skipped(tmp_path):
-    p = write(tmp_path / "s.jsonl", ["not json", '{"isCompactSummary": "yes"', summary("u1", "kept"),
-                                     rec(isCompactSummary=False, uuid="no", message={"content": "x"})])
+    p = write(tmp_path / "s.jsonl", [
+        "not json", '{"isCompactSummary": "yes"',
+        rec(type="user", isCompactSummary=True, uuid="m1", message="unexpected"),
+        rec(type="user", isCompactSummary=True, uuid="m2", message={"content": [{"type": "text", "text": None}]}),
+        rec(type="user", isCompactSummary=True, uuid="m3", message={"content": {"not": "a list"}}),
+        summary("u1", "kept"),
+        rec(isCompactSummary=False, uuid="no", message={"content": "x"})])
     assert [s.uuid for s in source.read_summaries(p)[0]] == ["u1"]
 
 
-def test_a_summary_repeated_in_the_file_is_yielded_once(tmp_path):
+def test_a_summary_already_seen_is_never_yielded_again_across_reads(tmp_path):
     p = write(tmp_path / "s.jsonl", [summary("u1", "first"), summary("u1", "first"), summary("u2", "second")])
-    assert [s.uuid for s in source.read_summaries(p)[0]] == ["u1", "u2"]
+    found, cursor = source.read_summaries(p)
+    assert [s.uuid for s in found] == ["u1", "u2"]
+    write(p, [summary("u1", "first"), summary("u1", "first"), summary("u2", "second"), summary("u1", "first")])
+    again, _ = source.read_summaries(p, cursor)
+    assert again == []
 
 
 def session(directory: Path, name: str, cwd: str):
@@ -86,23 +99,56 @@ def test_only_allowlisted_projects_map_to_transcript_dirs(tmp_path):
         session(projects / d, "s1.jsonl", cwd)
     (projects / "C--repos-alpha" / "s1").mkdir()                    # a session's subagent dir: not a transcript
     write(projects / "C--repos-alpha" / "s1" / "agent.jsonl", [summary("u2", "y")])
-    dirs = source.transcripts(projects, {"alpha": "C:\\repos\\alpha", "beta": "C:/repos/beta"})
-    assert {k: [p.name for p in v] for k, v in dirs.items()} == {"alpha": ["s1.jsonl"], "beta": ["s1.jsonl"]}
+    dirs = source.transcripts(projects, {"alpha": "C:\\repos\\alpha", "beta": "C:/repos/beta/", "none": "C:/x"})
+    assert {k: [p.name for p in v] for k, v in dirs.items()} == \
+        {"alpha": ["s1.jsonl"], "beta": ["s1.jsonl"], "none": []}       # an unmatched project is visible
 
 
-def test_a_session_from_another_path_that_encodes_alike_is_not_read_as_the_project(tmp_path):
-    """C:/repos/a_b is not allowlisted, but its sessions share a-b's directory."""
+def test_each_transcript_goes_to_the_project_its_own_cwd_names(tmp_path):
+    """C:/repos/a-b and C:/repos/a_b share one encoded directory."""
     d = tmp_path / "projects" / "C--repos-a-b"
     d.mkdir(parents=True)
     session(d, "mine.jsonl", "C:\\repos\\a-b")
     session(d, "theirs.jsonl", "C:\\repos\\a_b")
     write(d / "nocwd.jsonl", [summary("u1", "x")])
-    dirs = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b"})
-    assert [p.name for p in dirs["a-b"]] == ["mine.jsonl"]
+    late = d / "late.jsonl"                                           # the cwd sits past a long first record
+    late.write_bytes((rec(type="user", uuid="x", message={"content": "y" * 300_000}, cwd="C:\\repos\\a-b")
+                      + "\n").encode("utf-8"))
+    only = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b"})
+    assert [p.name for p in only["a-b"]] == ["late.jsonl", "mine.jsonl"]
+    both = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b", "a_b": "C:/repos/a_b"})
+    assert {k: [p.name for p in v] for k, v in both.items()} == \
+        {"a-b": ["late.jsonl", "mine.jsonl"], "a_b": ["theirs.jsonl"]}
 
 
-def test_two_projects_whose_paths_encode_alike_are_both_refused(tmp_path):
+def test_an_unreadable_transcript_is_skipped_not_fatal(tmp_path, monkeypatch):
+    d = tmp_path / "projects" / "C--repos-a"
+    d.mkdir(parents=True)
+    session(d, "locked.jsonl", "C:\\repos\\a")
+    session(d, "open.jsonl", "C:\\repos\\a")
+    real = open
+
+    def sharing_violation(path, *a, **kw):
+        if str(path).endswith("locked.jsonl"):
+            raise PermissionError(13, "sharing violation")
+        return real(path, *a, **kw)
+    monkeypatch.setattr("builtins.open", sharing_violation)
+    assert [p.name for p in source.transcripts(tmp_path / "projects", {"a": "C:/repos/a"})["a"]] == ["open.jsonl"]
+
+
+def test_a_linked_project_directory_is_not_followed(tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    session(target, "s.jsonl", "C:\\repos\\a")
     projects = tmp_path / "projects"
-    (projects / "C--repos-a-b").mkdir(parents=True)
-    write(projects / "C--repos-a-b" / "s.jsonl", [summary("u1", "x")])
-    assert source.transcripts(projects, {"a-b": "C:/repos/a-b", "a_b": "C:/repos/a_b"}) == {}
+    projects.mkdir()
+    link = projects / "C--repos-a"
+    try:
+        if sys.platform == "win32":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"cannot create a link here: {e}")
+    assert source.transcripts(projects, {"a": "C:/repos/a"}) == {"a": []}

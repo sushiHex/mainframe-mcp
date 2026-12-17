@@ -46,26 +46,28 @@ def _run(summaries, run_dir: Path, extract_model: str, audit_model: str, call) -
             for _ in range(2):                  # one retry: a transient failure is common, a second is not
                 r = call(name, prompt)
                 cost += r["cost_usd"]
-                _append(run_dir / "calls.jsonl", {"summary": n, "pass": which, "model": name, "ok": r["ok"],
-                                                  "cost_usd": r["cost_usd"], "error": r["error"],
+                error = r["error"]
+                if r["ok"]:                     # a reply the loop cannot use is a failed call too
+                    try:
+                        loop.parse(r["text"], loop.OPS[which])
+                    except loop.BadReply as e:
+                        error = str(e)
+                _append(run_dir / "calls.jsonl", {"summary": n, "pass": which, "model": name,
+                                                  "ok": not error, "cost_usd": r["cost_usd"], "error": error,
                                                   "reply": r["text"] if r["ok"] else None})
-                if r["ok"]:
+                if not error:
                     return r["text"]
             # The state is cumulative: a summary skipped would silently change every later one.
-            raise CallFailed(f"summary {n} {which}: {r['error']}")
+            raise CallFailed(f"summary {n} {which}: {error}")
         return ask
 
     error = ""
     for n, text in enumerate(summaries, 1):
         try:
-            try:
-                state, report = loop.step(state, text, n, model(extract_model, "extract", n),
-                                          model(audit_model, "audit", n))
-            except loop.BadReply:               # a garbled reply: the whole step once more, then stop
-                state, report = loop.step(state, text, n, model(extract_model, "extract", n),
-                                          model(audit_model, "audit", n))
-        except (CallFailed, loop.BadReply) as e:
-            error = f"summary {n}: {e}" if isinstance(e, loop.BadReply) else str(e)
+            state, report = loop.step(state, text, n, model(extract_model, "extract", n),
+                                      model(audit_model, "audit", n))
+        except CallFailed as e:
+            error = str(e)
             break
         done = n
         (run_dir / "state.json").write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")

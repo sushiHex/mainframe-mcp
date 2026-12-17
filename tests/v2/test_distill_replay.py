@@ -85,7 +85,7 @@ def test_a_call_that_fails_twice_stops_that_run_and_says_why(tmp_path):
     assert sum(1 for m, p in model.prompts if m == "sonnet" and "rescan runs" in p) == 2   # one retry
 
 
-def test_a_garbled_reply_retries_the_summary_once_then_stops_the_run(tmp_path):
+def test_a_garbled_reply_is_a_failed_call_retried_once_then_the_run_stops(tmp_path):
     t = transcript(tmp_path / "s.jsonl", TEXTS)
     model = Model()
     real = model.__call__
@@ -93,10 +93,28 @@ def test_a_garbled_reply_retries_the_summary_once_then_stops_the_run(tmp_path):
     def garbled_audit(m, prompt, **kw):
         r = real(m, prompt)
         return dict(r, text='{"retire": [') if m == "sonnet" else r
-    result = replay.replay([t], tmp_path / "out", call=garbled_audit)
+    out = tmp_path / "out"
+    result = replay.replay([t], out, call=garbled_audit)
     run = result["s"]["runs"][0]
-    assert run["summaries"] == 0 and "summary 1" in run["error"] and "not a JSON object" in run["error"]
-    assert sum(1 for m, _ in model.prompts if m == "haiku") == 2        # the whole step was tried twice
+    assert run["summaries"] == 0 and run["error"].startswith("summary 1 audit: ")
+    assert [m for m, _ in model.prompts] == ["haiku", "sonnet", "sonnet"]   # only the bad call is repeated
+    calls = [json.loads(x) for x in (out / "s" / "run-1" / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [c["ok"] for c in calls] == [True, False, False] and calls[1]["reply"] == '{"retire": ['
+
+
+def test_a_reply_that_turns_good_on_the_retry_completes_the_summary(tmp_path):
+    t = transcript(tmp_path / "s.jsonl", TEXTS[:1])
+    model = Model()
+    real, bad = model.__call__, [True]
+
+    def once_garbled(m, prompt, **kw):
+        r = real(m, prompt)
+        if m == "haiku" and bad:
+            bad.pop()
+            return dict(r, text="Sure! Here it is.")
+        return r
+    run = replay.replay([t], tmp_path / "out", call=once_garbled)["s"]["runs"][0]
+    assert (run["summaries"], run["live"], run["error"]) == (1, 1, "")
 
 
 @pytest.mark.parametrize("where", ["exists", "in_git"])

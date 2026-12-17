@@ -4,13 +4,12 @@ Claude Code keeps one JSONL transcript per session under
 `~/.claude/projects/<encoded cwd>/<session id>.jsonl`. Each compaction appends
 a main-thread `isCompactSummary` record with its own uuid. Transcripts reach
 gigabytes and are appended to while they are read, so reading is incremental
-from a byte offset, and only complete, newline-terminated records are
-consumed: a record still being written is read on the next pass.
+from a `Cursor`, and only complete, newline-terminated records are consumed: a
+record still being written is read on the next pass.
 
 Only allowlisted projects are opened. The directory name encodes the session's
-cwd lossily (every non-alphanumeric becomes '-'), so a project is matched by
-its encoded path, exactly, and two projects that encode alike are both refused
-rather than guessed between.
+cwd lossily (every non-alphanumeric becomes '-'), so two paths can share a
+directory: each transcript belongs to the project its own recorded cwd names.
 """
 import hashlib
 import json
@@ -19,10 +18,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _MARK = b"isCompactSummary"
+_TAIL = 4096                        # bytes before the offset that fingerprint what was consumed
+_HEAD = 1024 * 1024                 # where a transcript's cwd is looked for
+_CWD = re.compile(rb'"cwd":("(?:[^"\\]|\\.)*")')
 
 
 class TranscriptChanged(Exception):
-    """The transcript is shorter than what was already consumed: it was
+    """The bytes already consumed are not there any more: the transcript was
     truncated or replaced. Never read as 'no new summaries'."""
 
 
@@ -33,80 +35,91 @@ class Summary:
     text: str
 
 
+@dataclass(frozen=True)
+class Cursor:
+    """How far a transcript has been read: the offset just past the last
+    complete record, a fingerprint of the bytes before it, and the uuids of the
+    summaries already yielded. Persist it together with the state it produced."""
+    offset: int = 0
+    tail: str = ""
+    seen: frozenset = frozenset()
+
+
+def _path(p) -> str:
+    return str(p).replace("\\", "/").rstrip("/")
+
+
 def encode(path) -> str:
     """Claude Code's project directory name for a cwd."""
-    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+    return re.sub(r"[^A-Za-z0-9]", "-", _path(path))
 
 
-def _same_path(a, b) -> bool:
-    def norm(p):
-        return str(p).replace("\\", "/").rstrip("/").casefold()
-    return norm(a) == norm(b)
-
-
-def cwd_of(path, head_bytes: int = 256 * 1024) -> str:
-    """The session's working directory, from the first record that names one
-    near the start of the transcript; "" if none does."""
+def cwd_of(path) -> str:
+    """The session's working directory: the first `cwd` field near the start of
+    the transcript, even inside a record longer than the window; "" if none."""
     with open(path, "rb") as f:
-        head = f.read(head_bytes)
-    for line in head.split(b"\n")[:-1]:
-        if b'"cwd"' in line:
-            try:
-                cwd = json.loads(line).get("cwd")
-            except (ValueError, AttributeError):
-                continue
-            if isinstance(cwd, str) and cwd:
-                return cwd
-    return ""
+        m = _CWD.search(f.read(_HEAD))
+    try:
+        cwd = json.loads(m.group(1)) if m else ""
+    except ValueError:
+        return ""
+    return cwd if isinstance(cwd, str) else ""
 
 
 def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
-    """{project: its main-thread transcripts}, for the given projects only.
-
-    The directory name is a lossy encoding, so a different path can share a
-    project's directory: each transcript's own recorded cwd must be the
-    project's path, or it is not that project's. Linked directories are not
-    followed."""
-    names: dict[str, list[str]] = {}
+    """{project: its main-thread transcripts} for every given project; a
+    project with none maps to [] so it can be reported. Linked directories
+    and files are not followed, and a transcript that cannot be opened now is
+    skipped, to be found on the next pass."""
+    by_dir: dict[str, dict[str, str]] = {}
     for name, path in project_paths.items():
-        names.setdefault(encode(path).casefold(), []).append(name)
-    out = {}
+        by_dir.setdefault(encode(path).casefold(), {})[_path(path).casefold()] = name
+    out: dict[str, list[Path]] = {name: [] for name in project_paths}
     root = Path(projects_dir)
     if not root.is_dir():
         return out
+    real_root = root.resolve()
     for d in sorted(root.iterdir()):
-        owners = names.get(d.name.casefold(), [])
-        if len(owners) != 1 or not d.is_dir() or d.is_symlink() or getattr(d, "is_junction", lambda: False)():
+        owners = by_dir.get(d.name.casefold())
+        if not owners or not d.is_dir() or d.resolve() != real_root / d.name:
             continue
-        name = owners[0]
-        out[name] = [p for p in sorted(d.glob("*.jsonl"))
-                     if p.is_file() and _same_path(cwd_of(p), project_paths[name])]
+        for p in sorted(d.glob("*.jsonl")):
+            if not p.is_file() or p.resolve() != real_root / d.name / p.name:
+                continue
+            try:
+                name = owners.get(_path(cwd_of(p)).casefold())
+            except OSError:
+                continue
+            if name:
+                out[name].append(p)
     return out
 
 
-def identity(path) -> str:
-    """A transcript only grows, so its first record names it: if this changes,
-    the file was replaced."""
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.readline()).hexdigest()[:16]
+def _fingerprint(f, offset: int) -> str:
+    start = max(0, offset - _TAIL)
+    f.seek(start)
+    return hashlib.sha256(f.read(offset - start)).hexdigest()[:16]
 
 
-def _text(content) -> str:
+def _text(rec: dict) -> str:
+    message = rec.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, list):
-        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-    return str(content or "")
+        return "\n".join(b["text"] for b in content
+                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return content if isinstance(content, str) else ""
 
 
-def read_summaries(path, offset: int = 0) -> tuple[list[Summary], int]:
-    """Main-thread summaries after `offset`, and the offset just past the last
-    complete record. Raises TranscriptChanged if the file is shorter than
-    `offset`, and lets an OSError (a sharing violation on Windows) propagate,
-    so the caller retries without advancing."""
-    found, seen = [], set()
+def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Cursor]:
+    """Main-thread summaries after `cursor`, none it has already seen, and the
+    cursor after them. Raises TranscriptChanged if the bytes the cursor
+    consumed changed, and lets an OSError (a sharing violation on Windows)
+    propagate, so the caller retries without advancing."""
+    found, seen, offset = [], set(cursor.seen), cursor.offset
     with open(path, "rb") as f:
-        f.seek(0, 2)
-        if f.tell() < offset:
-            raise TranscriptChanged(f"{path}: {f.tell()} bytes, {offset} already consumed")
+        size = f.seek(0, 2)
+        if offset and (size < offset or _fingerprint(f, offset) != cursor.tail):
+            raise TranscriptChanged(f"{path}: the {offset} bytes already consumed changed")
         f.seek(offset)
         for line in f:
             if not line.endswith(b"\n"):
@@ -120,9 +133,8 @@ def read_summaries(path, offset: int = 0) -> tuple[list[Summary], int]:
                 continue
             if not isinstance(rec, dict) or rec.get("isCompactSummary") is not True or rec.get("isSidechain"):
                 continue
-            text = _text((rec.get("message") or {}).get("content"))
-            uuid = str(rec.get("uuid") or "")
+            text, uuid = _text(rec), str(rec.get("uuid") or "")
             if uuid and uuid not in seen and text.strip():
                 seen.add(uuid)
                 found.append(Summary(uuid, str(rec.get("timestamp") or ""), text))
-    return found, offset
+        return found, Cursor(offset, _fingerprint(f, offset), frozenset(seen))

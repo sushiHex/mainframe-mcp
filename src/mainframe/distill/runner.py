@@ -47,7 +47,8 @@ def claude_call(model: str, prompt: str, timeout: float = 900, command: list[str
         res = json.loads(proc.stdout)
     except ValueError:
         return dict(out, error=f"output is not JSON: {proc.stdout.strip()[:200]}")
-    cost = float(res.get("total_cost_usd") or 0) if isinstance(res, dict) else 0.0
+    cost = res.get("total_cost_usd") if isinstance(res, dict) else None
+    cost = float(cost) if isinstance(cost, (int, float)) else 0.0
     # Only a completed turn's answer is an answer: a system message, an error
     # subtype (max turns, execution error) or an empty result is not.
     if not (isinstance(res, dict) and res.get("type") == "result" and res.get("subtype") == "success"
