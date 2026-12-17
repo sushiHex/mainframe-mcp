@@ -40,7 +40,7 @@ RESCAN = item("rescan reconciles the index with the lanes after a restart.", "re
 
 
 def run(state, extract_reply, audit_reply=None, summary=SUMMARY, n=1):
-    extract, audit = model(extract_reply), model(audit_reply or {})
+    extract, audit = model(extract_reply), model({} if audit_reply is None else audit_reply)
     out, report = loop.step(state, summary, n, extract, audit)
     return out, report, extract, audit
 
@@ -160,9 +160,81 @@ def test_the_prompts_carry_the_state_and_the_summary_verbatim():
     assert WATCHER["statement"] in audit.prompts[0] and braces in audit.prompts[0]
 
 
-@pytest.mark.parametrize("reply", ["not json at all", "[1, 2]", '{"add": "x", "promote": [1]}', ""])
-def test_malformed_model_output_changes_nothing(reply):
+@pytest.mark.parametrize("reply", ["not json at all", "[1, 2]", '{"retire": [{"id": "A001"', ""])
+@pytest.mark.parametrize("which", ["extract", "audit"])
+def test_a_reply_that_is_not_a_json_object_fails_the_round(reply, which):
+    """Fail closed: a truncated audit must not approve the extractor's changes,
+    and a garbled extract must not mark the summary as done with nothing in it."""
     state, *_ = run(loop.new_state(), {"add": [WATCHER]})
-    later, report, _, _ = run(state, reply, reply, n=2)
-    assert later["accepted"] == state["accepted"] and later["pending"] == state["pending"]
-    assert report["added"] == 0
+    good = {"retire": [{"id": "A001", "because": "debounces file events"}]}
+    with pytest.raises(loop.BadReply):
+        run(state, reply if which == "extract" else good, reply if which == "audit" else {}, n=2)
+
+
+def test_an_empty_object_or_unknown_op_shapes_change_nothing():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    later, report, _, _ = run(state, '{"add": "x", "promote": [1]}', "{}", n=2)
+    assert later["accepted"] == state["accepted"] and report["added"] == 0
+
+
+def test_a_quote_too_short_to_locate_anything_is_not_evidence():
+    state, report, _, _ = run(loop.new_state(), {"add": [item("Retries are mandatory.", "retries")]})
+    assert not state["accepted"] and report["dropped"] == 1
+
+
+def test_a_rejected_change_to_a_promoted_item_restores_the_pending_item_exactly():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
+    state, *_ = run(loop.new_state(), {"add": [proposal]})
+    original = copy.deepcopy(state["pending"]["P001"])
+    state, *_ = run(state, {"promote": [{"id": "P001", "because": "retries a failed rescan"}],
+                            "revise": [{"id": "P001", "statement": "Nine retries.", "because": "retries a failed"}]},
+                    {"reject": [{"id": "P001", "why": "unsupported"}]}, n=2)
+    assert state["pending"]["P001"] == original and not state["accepted"]
+
+
+def test_a_restored_retirement_returns_the_item_as_it_was_before_the_round():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    original = copy.deepcopy(state["accepted"]["A001"])
+    state, *_ = run(state, {"revise": [{"id": "A001", "statement": "Debounce is 9 s.", "because": "debounces file"}],
+                            "retire": [{"id": "A001", "because": "debounces file events"}]},
+                    {"restore": [{"id": "A001", "why": "still true"}]}, n=2)
+    assert state["accepted"]["A001"] == original
+
+
+def test_a_promote_whose_settled_text_is_denied_stays_pending():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
+    state, *_ = run(loop.new_state(), {"add": [proposal]})
+    state, report, _, _ = run(state, {"promote": [{"id": "P001", "statement": "Merging the retry PR was authorized.",
+                                                   "because": "retries a failed rescan"}]}, n=2)
+    assert "P001" in state["pending"] and not state["accepted"] and report["promoted"] == 0
+
+
+def test_promote_and_revise_carry_their_own_quote_and_a_settled_status():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
+    state, *_ = run(loop.new_state(), {"add": [proposal, WATCHER]})
+    state, *_ = run(state, {"promote": [{"id": "P001", "because": "retries a failed rescan with backoff"}],
+                            "revise": [{"id": "A001", "statement": "Debounce: 2 s.",
+                                        "because": "debounces file events for"}]}, n=2)
+    p, a = state["accepted"]["P001"], state["accepted"]["A001"]
+    assert (p["status"], p["evidence"]) == ("settled", "retries a failed rescan with backoff")
+    assert a["evidence"] == "debounces file events for"
+
+
+def test_a_revise_that_changes_nothing_keeps_the_revision():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    state, report, _, _ = run(state, {"revise": [{"id": "A001", "statement": WATCHER["statement"],
+                                                  "because": "debounces file events"}]}, n=2)
+    assert state["accepted"]["A001"]["rev"] == 1 and report["revised"] == 0
+
+
+@pytest.mark.parametrize("statement, kept", [
+    ("Merging PR #12 was authorized by the user.", False),
+    ("You may push once.", False),
+    ("Go ahead and merge PR 12.", False),
+    ("Do 1-5.", False),
+    ("Authorization uses OAuth device flow.", True),
+    ("Only maintainers are allowed to merge to main.", True),
+    ("The user approved the private memory lane design.", True),
+])
+def test_the_authorization_backstop_drops_one_time_grants_only(statement, kept):
+    assert bool(loop._statement(statement)) is kept

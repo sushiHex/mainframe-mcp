@@ -15,14 +15,15 @@ import subprocess
 from mainframe.distill import CHILD_ENV
 
 SYSTEM = "You are a precise information extractor. You never use tools; you answer with JSON only."
-TOOLS = ("Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch",
-         "Agent", "Skill", "ToolSearch", "TodoWrite", "NotebookEdit")
 
 
 def isolated_args(model: str) -> list[str]:
+    # `--tools ""` makes no built-in tool available at all (a deny list
+    # would miss any tool added later); `--strict-mcp-config` with no config
+    # loads no MCP server.
     return ["-p", "--model", model, "--no-session-persistence", "--max-turns", "1",
             "--system-prompt", SYSTEM, "--strict-mcp-config", "--setting-sources", "project",
-            "--disallowedTools", *TOOLS, "--output-format", "json"]
+            "--tools", "", "--output-format", "json"]
 
 
 def claude_call(model: str, prompt: str, timeout: float = 900, command: list[str] | None = None) -> dict:
@@ -47,6 +48,9 @@ def claude_call(model: str, prompt: str, timeout: float = 900, command: list[str
     except ValueError:
         return dict(out, error=f"output is not JSON: {proc.stdout.strip()[:200]}")
     cost = float(res.get("total_cost_usd") or 0) if isinstance(res, dict) else 0.0
-    if not isinstance(res, dict) or res.get("is_error") or not isinstance(res.get("result"), str):
+    # Only a completed turn's answer is an answer: a system message, an error
+    # subtype (max turns, execution error) or an empty result is not.
+    if not (isinstance(res, dict) and res.get("type") == "result" and res.get("subtype") == "success"
+            and not res.get("is_error") and isinstance(res.get("result"), str) and res["result"].strip()):
         return dict(out, cost_usd=cost, error=f"no result: {str(res)[:200]}")
     return dict(out, ok=True, text=res["result"], cost_usd=cost)

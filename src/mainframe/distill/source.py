@@ -38,8 +38,35 @@ def encode(path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(path))
 
 
+def _same_path(a, b) -> bool:
+    def norm(p):
+        return str(p).replace("\\", "/").rstrip("/").casefold()
+    return norm(a) == norm(b)
+
+
+def cwd_of(path, head_bytes: int = 256 * 1024) -> str:
+    """The session's working directory, from the first record that names one
+    near the start of the transcript; "" if none does."""
+    with open(path, "rb") as f:
+        head = f.read(head_bytes)
+    for line in head.split(b"\n")[:-1]:
+        if b'"cwd"' in line:
+            try:
+                cwd = json.loads(line).get("cwd")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(cwd, str) and cwd:
+                return cwd
+    return ""
+
+
 def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
-    """{project: its main-thread transcripts}, for the given projects only."""
+    """{project: its main-thread transcripts}, for the given projects only.
+
+    The directory name is a lossy encoding, so a different path can share a
+    project's directory: each transcript's own recorded cwd must be the
+    project's path, or it is not that project's. Linked directories are not
+    followed."""
     names: dict[str, list[str]] = {}
     for name, path in project_paths.items():
         names.setdefault(encode(path).casefold(), []).append(name)
@@ -49,8 +76,11 @@ def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
         return out
     for d in sorted(root.iterdir()):
         owners = names.get(d.name.casefold(), [])
-        if d.is_dir() and len(owners) == 1:
-            out[owners[0]] = sorted(p for p in d.glob("*.jsonl") if p.is_file())
+        if len(owners) != 1 or not d.is_dir() or d.is_symlink() or getattr(d, "is_junction", lambda: False)():
+            continue
+        name = owners[0]
+        out[name] = [p for p in sorted(d.glob("*.jsonl"))
+                     if p.is_file() and _same_path(cwd_of(p), project_paths[name])]
     return out
 
 
@@ -72,7 +102,7 @@ def read_summaries(path, offset: int = 0) -> tuple[list[Summary], int]:
     complete record. Raises TranscriptChanged if the file is shorter than
     `offset`, and lets an OSError (a sharing violation on Windows) propagate,
     so the caller retries without advancing."""
-    found = []
+    found, seen = [], set()
     with open(path, "rb") as f:
         f.seek(0, 2)
         if f.tell() < offset:
@@ -91,6 +121,8 @@ def read_summaries(path, offset: int = 0) -> tuple[list[Summary], int]:
             if not isinstance(rec, dict) or rec.get("isCompactSummary") is not True or rec.get("isSidechain"):
                 continue
             text = _text((rec.get("message") or {}).get("content"))
-            if rec.get("uuid") and text.strip():
-                found.append(Summary(str(rec["uuid"]), str(rec.get("timestamp") or ""), text))
+            uuid = str(rec.get("uuid") or "")
+            if uuid and uuid not in seen and text.strip():
+                seen.add(uuid)
+                found.append(Summary(uuid, str(rec.get("timestamp") or ""), text))
     return found, offset

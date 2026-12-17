@@ -85,6 +85,20 @@ def test_a_call_that_fails_twice_stops_that_run_and_says_why(tmp_path):
     assert sum(1 for m, p in model.prompts if m == "sonnet" and "rescan runs" in p) == 2   # one retry
 
 
+def test_a_garbled_reply_retries_the_summary_once_then_stops_the_run(tmp_path):
+    t = transcript(tmp_path / "s.jsonl", TEXTS)
+    model = Model()
+    real = model.__call__
+
+    def garbled_audit(m, prompt, **kw):
+        r = real(m, prompt)
+        return dict(r, text='{"retire": [') if m == "sonnet" else r
+    result = replay.replay([t], tmp_path / "out", call=garbled_audit)
+    run = result["s"]["runs"][0]
+    assert run["summaries"] == 0 and "summary 1" in run["error"] and "not a JSON object" in run["error"]
+    assert sum(1 for m, _ in model.prompts if m == "haiku") == 2        # the whole step was tried twice
+
+
 @pytest.mark.parametrize("where", ["exists", "in_git"])
 def test_the_output_must_be_new_and_outside_git(tmp_path, where):
     t = transcript(tmp_path / "s.jsonl", TEXTS)

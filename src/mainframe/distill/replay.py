@@ -58,9 +58,14 @@ def _run(summaries, run_dir: Path, extract_model: str, audit_model: str, call) -
     error = ""
     for n, text in enumerate(summaries, 1):
         try:
-            state, report = loop.step(state, text, n, model(extract_model, "extract", n), model(audit_model, "audit", n))
-        except CallFailed as e:
-            error = str(e)
+            try:
+                state, report = loop.step(state, text, n, model(extract_model, "extract", n),
+                                          model(audit_model, "audit", n))
+            except loop.BadReply:               # a garbled reply: the whole step once more, then stop
+                state, report = loop.step(state, text, n, model(extract_model, "extract", n),
+                                          model(audit_model, "audit", n))
+        except (CallFailed, loop.BadReply) as e:
+            error = f"summary {n}: {e}" if isinstance(e, loop.BadReply) else str(e)
             break
         done = n
         (run_dir / "state.json").write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")

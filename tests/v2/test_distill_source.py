@@ -67,15 +67,38 @@ def test_malformed_and_unrelated_lines_are_skipped(tmp_path):
     assert [s.uuid for s in source.read_summaries(p)[0]] == ["u1"]
 
 
+def test_a_summary_repeated_in_the_file_is_yielded_once(tmp_path):
+    p = write(tmp_path / "s.jsonl", [summary("u1", "first"), summary("u1", "first"), summary("u2", "second")])
+    assert [s.uuid for s in source.read_summaries(p)[0]] == ["u1", "u2"]
+
+
+def session(directory: Path, name: str, cwd: str):
+    return write(directory / name, [rec(type="permission-mode", mode="default"),
+                                    rec(type="user", uuid="x", cwd=cwd, message={"content": "hi"}),
+                                    summary("u1", "x", cwd=cwd)])
+
+
 def test_only_allowlisted_projects_map_to_transcript_dirs(tmp_path):
     projects = tmp_path / "projects"
-    for d in ("C--repos-alpha", "c--repos-beta", "C--repos-gamma", "C--repos-alpha-tools"):
+    for d, cwd in (("C--repos-alpha", "C:\\repos\\alpha"), ("c--repos-beta", "c:\\repos\\beta"),
+                   ("C--repos-gamma", "C:\\repos\\gamma"), ("C--repos-alpha-tools", "C:\\repos\\alpha-tools")):
         (projects / d).mkdir(parents=True)
-        write(projects / d / "s1.jsonl", [summary("u1", "x")])
+        session(projects / d, "s1.jsonl", cwd)
     (projects / "C--repos-alpha" / "s1").mkdir()                    # a session's subagent dir: not a transcript
     write(projects / "C--repos-alpha" / "s1" / "agent.jsonl", [summary("u2", "y")])
     dirs = source.transcripts(projects, {"alpha": "C:\\repos\\alpha", "beta": "C:/repos/beta"})
     assert {k: [p.name for p in v] for k, v in dirs.items()} == {"alpha": ["s1.jsonl"], "beta": ["s1.jsonl"]}
+
+
+def test_a_session_from_another_path_that_encodes_alike_is_not_read_as_the_project(tmp_path):
+    """C:/repos/a_b is not allowlisted, but its sessions share a-b's directory."""
+    d = tmp_path / "projects" / "C--repos-a-b"
+    d.mkdir(parents=True)
+    session(d, "mine.jsonl", "C:\\repos\\a-b")
+    session(d, "theirs.jsonl", "C:\\repos\\a_b")
+    write(d / "nocwd.jsonl", [summary("u1", "x")])
+    dirs = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b"})
+    assert [p.name for p in dirs["a-b"]] == ["mine.jsonl"]
 
 
 def test_two_projects_whose_paths_encode_alike_are_both_refused(tmp_path):
