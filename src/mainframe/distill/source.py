@@ -59,12 +59,13 @@ def encode(path) -> str:
 def cwd_of(path) -> str:
     """The session's working directory: the first record's own top-level
     `cwd` (never one nested in a tool result), within the first 8 MiB; "" if
-    none."""
+    none. Never more than that is read, even inside one oversized record."""
     read = 0
     with open(path, "rb") as f:
-        for line in f:
+        while read < _HEAD:
+            line = f.readline(_HEAD - read)
             read += len(line)
-            if read > _HEAD or not line.endswith(b"\n"):
+            if not line.endswith(b"\n"):
                 break
             if b'"cwd"' not in line:
                 continue

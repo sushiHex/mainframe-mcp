@@ -169,6 +169,9 @@ def test_the_prompts_carry_the_state_and_the_summary_verbatim():
     '{"restore": [["A001"]]}',                                # an element that is not an object
     '{"restore": [{"id": ["A001"]}]}',                        # a field that is not a scalar
     '{"rejects": []}',                                        # an op this pass does not have
+    '{"restore": [{"id": "A001", "why": "x"}], "restore": []}',  # a second key erasing the first
+    '{"restore": [{"id": "A001", "id": "A002"}]}',
+    '{"restore": [{"id": "A001", "why": 5}]}',                # a text field that is not text
 ])
 @pytest.mark.parametrize("which", ["extract", "audit"])
 def test_a_reply_that_is_not_exactly_an_object_of_ops_fails_the_round(reply, which):
@@ -253,6 +256,60 @@ def test_a_statement_already_live_is_not_added_or_revised_into_a_duplicate():
         "add": [dict(WATCHER, statement="the watcher debounces file events for 2 seconds. ")],
         "revise": [{"id": "A002", "statement": WATCHER["statement"], "because": "rescan reconciles the index"}]}, n=2)
     assert later["accepted"] == state["accepted"] and report["dropped"] == 2
+
+
+def test_a_statement_differing_only_in_an_operator_is_not_a_duplicate():
+    state, report, _, _ = run(loop.new_state(), {"add": [
+        item("Retries occur when latency < 50 ms.", "debounces file events"),
+        item("Retries occur when latency > 50 ms.", "debounces file events"),
+        item("The timeout is 2*60 seconds.", "debounces file events"),
+        item("The timeout is 2+60 seconds.", "debounces file events")]})
+    assert len(state["accepted"]) == 4 and report["dropped"] == 0
+
+
+@pytest.mark.parametrize("audit", [
+    {"restore": [{"id": "A001", "why": "unrelated"}]},
+    {"reject": [{"id": "A001", "why": "unsupported"}]},
+])
+def test_no_rollback_can_make_two_live_items_say_the_same_thing(audit):
+    """A statement held before the round stays reserved for the round: undoing
+    the round's change to its item brings it back."""
+    state, *_ = run(loop.new_state(), {"add": [WATCHER, RESCAN]})
+    first = ({"retire": [{"id": "A001", "because": "debounces file events"}]} if "restore" in audit else
+             {"revise": [{"id": "A001", "statement": "Debounce is 2 s.", "because": "debounces file events"}]})
+    later, report, _, _ = run(state, dict(first, revise=first.get("revise", []) + [
+        {"id": "A002", "statement": WATCHER["statement"], "because": "rescan reconciles the index"}]), audit, n=2)
+    statements = [a["statement"] for a in later["accepted"].values()]
+    assert sorted(statements) == sorted([WATCHER["statement"], RESCAN["statement"]])
+
+
+def test_a_proposal_is_promoted_only_by_a_later_summary():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
+    state, report, _, _ = run(loop.new_state(), {"add": [proposal],
+                                                 "promote": [{"id": "P001", "because": "retries a failed rescan"}]})
+    assert list(state["pending"]) == ["P001"] and not state["accepted"] and report["dropped"] == 1
+
+
+def test_a_promote_statement_that_is_not_text_fails_the_round():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="open")
+    state, *_ = run(loop.new_state(), {"add": [proposal]})
+    with pytest.raises(loop.BadReply):
+        run(state, {"promote": [{"id": "P001", "statement": True, "because": "retries a failed rescan"}]}, n=2)
+
+
+def test_a_blank_promote_checks_the_stored_text_like_any_other():
+    state = loop.new_state()
+    state["pending"]["P001"] = dict(item("Merging PR #12 was authorized by the user.", "Merging PR #12 was"),
+                                    status="proposed", id="P001")
+    state["seq"]["P"] = 1
+    later, report, _, _ = run(state, {"promote": [{"id": "P001", "because": "Merging PR #12 was authorized"}]}, n=2)
+    assert not later["accepted"] and report["dropped"] == 1
+
+
+def test_an_overlong_statement_is_dropped_never_cut():
+    """Cutting could drop the condition, exception or negation at the end."""
+    long = "The watcher debounces file events " + "unless the lane is paused " * 50 + "and never otherwise."
+    assert len(long) > 1200 and loop._statement(long) == ""
 
 
 def test_a_rejected_change_to_a_promoted_item_restores_the_pending_item_exactly():
@@ -344,6 +401,8 @@ def test_a_revise_that_changes_nothing_keeps_the_revision():
     "The user gave permission to merge PR 12.",
     "Merge PR #12 approved by user.",
     "The user approved v2.1 for release.",
+    "The user authorized the team to deploy now.",
+    "The user approved PR #12 for merge.",
 ])
 def test_the_authorization_backstop_drops_every_one_time_grant(statement):
     assert loop._statement(statement) == ""
@@ -358,6 +417,9 @@ def test_the_authorization_backstop_drops_every_one_time_grant(statement):
     "Direct pushes are not allowed.",
     "Never merge a PR that is not approved.",
     "Approved snapshots are deleted after 30 days.",
+    "You are not allowed to push to main.",
+    "It is not OK to push directly to main.",
+    "The design was approved because it lets us ship faster.",
 ])
 def test_the_authorization_backstop_keeps_what_grants_nothing(statement):
     assert loop._statement(statement) == statement
@@ -366,6 +428,7 @@ def test_the_authorization_backstop_keeps_what_grants_nothing(statement):
 @pytest.mark.parametrize("statement", [
     "Only maintainers are allowed to merge to main.",
     "The release process was approved as the permanent policy.",
+    "Only approved releases may ship.",
 ])
 def test_a_standing_rule_phrased_as_a_grant_is_dropped_too(statement):
     """The backstop cannot tell a standing rule from a one-time grant when both

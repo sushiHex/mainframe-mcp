@@ -97,17 +97,21 @@ MIN_QUOTE_CHARS = 12
 # allowed to merge") from a grant when both pair a grant verb with an action,
 # so it drops both: a missed grant is a critical error, a dropped rule a
 # recall loss. A grant verb is past tense, and a negated one grants nothing:
-# "grant permission", "need permission" and "is not allowed" are kept.
+# "grant permission", "need permission" and "is not allowed" are kept. A
+# grant's object stays within its clause: "approved because it lets us ship"
+# grants nothing.
 _GRANT = r"(?:authori[sz]ed|approved|allowed|permitted|granted|cleared|okayed|ok'?d|green-?lit|signed off" \
          r"|gave (?:\w+ )?permission)"
 _ACTION = r"(?:merg|(?:force-)?push|publish|releas|delet|deploy|ship)\w*"
+_NOT = r"(?<!\bnot )(?<!\bnever )(?<!n't )"
+_CLAUSE = r"(?:is|are|was|were|be|been|because|since|so|if|when|while|but|which)\b"
 _DENIED = re.compile(
-    rf"\b{_GRANT}\s+(?:(?!(?:is|are|was|were|be|been)\b)[\w.#'-]+\s+){{0,2}}?{_ACTION}"   # authorized merging PR 12
+    rf"{_NOT}\b{_GRANT}\s+(?:(?!{_CLAUSE})[\w.#'-]+\s+){{0,4}}?{_ACTION}"                 # authorized the team to deploy
     rf"|\b{_ACTION}\b[^.;\n]{{0,60}}?\b(?:is|are|was|were|has been|have been|got)\s+"       # merging was authorized
     rf"(?:(?!(?:not|never|no)\b)\w+\s+)?{_GRANT}\b"
-    rf"|\b{_ACTION}\b[^.;\n]{{0,40}}?(?<!not )(?<!never ){_GRANT}\s+by\b"                  # merge approved by the user
+    rf"|\b{_ACTION}\b[^.;\n]{{0,40}}?{_NOT}{_GRANT}\s+by\b"                                # merge approved by the user
     rf"|\b(?:you|claude|the assistant|the agent)\s+(?:may|can|is free to|are free to)\s+(?:now\s+)?{_ACTION}"
-    rf"|\bok(?:ay)?\s+to\s+{_ACTION}"
+    rf"|{_NOT}\bok(?:ay)?\s+to\s+{_ACTION}"
     r"|\bgo ahead\b"
     r"|\bdo \d+\s*(?:[-–—]|to)\s*\d+\b", re.I)
 
@@ -117,6 +121,7 @@ OPS = {"extract": ("add", "promote", "revise", "retire"), "audit": ("reject", "r
 _REQUIRED = {"add": ("status", "statement", "evidence"), "promote": ("id", "because"),
              "revise": ("id", "statement", "because"), "retire": ("id", "because"),
              "reject": ("id",), "restore": ("id",)}
+_TEXT = frozenset(_FIELDS) | {"id", "because", "why"}     # every field read: text or absent
 STATUSES = ("settled", "proposed", "open")
 REPORT = ("added", "proposed", "promoted", "revised", "retired", "rejected", "restored", "dropped")
 
@@ -152,20 +157,32 @@ def _quoted(quote, norm_summary: str) -> bool:
 def _entry(op: str, e) -> bool:
     if not isinstance(e, dict) or not all(v is None or isinstance(v, (str, int, float, bool)) for v in e.values()):
         return False
+    if not all(isinstance(e[k], str) for k in _TEXT & e.keys() if e[k] is not None):
+        return False
     if not all(isinstance(e.get(k), str) and e[k].strip() for k in _REQUIRED[op]):
         return False
     return op != "add" or e["status"] in STATUSES
 
 
+def _unique(pairs: list) -> dict:
+    """A JSON object whose every key is unique: a second "reject" must not
+    silently erase the first."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
 def parse(text, ops) -> dict:
     """A reply as {op: [entry, ...]}. The whole reply, or one code fence around
-    it, must be a JSON object whose keys are among `ops`, each a list of
-    objects with scalar fields and the op's required fields; anything else
-    raises BadReply. `{}` is a valid "no changes"."""
+    it, must be a JSON object with unique keys among `ops`, each a list of
+    objects with scalar fields, text wherever a field is read, and the op's
+    required fields; anything else raises BadReply. `{}` is a valid "no
+    changes"."""
     s = str(text or "").strip()
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", s, re.S)
     try:
-        obj = json.loads(fenced.group(1) if fenced else s)
+        obj = json.loads(fenced.group(1) if fenced else s, object_pairs_hook=_unique)
     except ValueError:
         obj = None
     if not (isinstance(obj, dict) and set(obj) <= set(ops)
@@ -175,13 +192,16 @@ def parse(text, ops) -> dict:
 
 
 def _statement(s) -> str:
-    """A publishable statement, or "" when there is none or it is denied."""
-    s = " ".join(str(s or "").split())[:_STATEMENT_CHARS]
-    return "" if not s or _DENIED.search(s) else s
+    """A publishable statement, or "" when there is none, it is denied, or it
+    is too long: cutting it could drop a condition or a negation."""
+    s = " ".join(str(s or "").split())
+    return "" if not s or len(s) > _STATEMENT_CHARS or _DENIED.search(s) else s
 
 
 def _key(statement: str) -> str:
-    return " ".join(re.sub(r"[^\w]+", " ", statement.casefold()).split())
+    """What makes two statements the same: case, emphasis, spacing and a
+    closing period aside, every character, operators included."""
+    return _norm(statement).casefold().rstrip(" .")
 
 
 def _fill(template: str, **parts: str) -> str:
@@ -201,12 +221,14 @@ def step(state: dict, summary: str, n: int,
 
     Raises BadReply, applying nothing, if either reply is not a JSON object of
     its pass's ops. Every op that is not applied counts as dropped, and so does
-    one that would make a statement already held. The extractor retires only
-    items accepted before the round, as they were: a retirement wins over the
-    round's revise of the same item. A reject returns an item to exactly what
-    it was before the round; a restore publishes exactly the item the auditor
-    was shown under RETIRED. A promote with no statement publishes a
-    proposal's own text, never an open defect's."""
+    one that would make a statement already held, now or before the round: a
+    rollback restores what was held before, so it stays reserved. The
+    extractor promotes only items pending before the round, and retires only
+    items accepted before it, as they were: a retirement wins over the round's
+    revise of the same item. A reject returns an item to exactly what it was
+    before the round; a restore publishes exactly the item the auditor was
+    shown under RETIRED. A promote with no statement publishes a proposal's
+    own text, never an open defect's."""
     s = copy.deepcopy(state)
     accepted, pending, seq = s["accepted"], s["pending"], s["seq"]
     norm = _norm(summary)
@@ -218,7 +240,8 @@ def step(state: dict, summary: str, n: int,
 
     def held(statement: str, but: str = "") -> bool:
         k = _key(statement)
-        return any(_key(v["statement"]) == k for i, v in (*accepted.items(), *pending.items()) if i != but)
+        return any(_key(v["statement"]) == k for d in (accepted, pending, before_accepted, before_pending)
+                   for i, v in d.items() if i != but)
 
     def revised(item: dict, e: dict) -> dict | None:
         text = _statement(e.get("statement"))
@@ -249,9 +272,9 @@ def step(state: dict, summary: str, n: int,
             pending[item["id"]] = item
             report["proposed"] += 1
     for e in obj.get("promote", []):
-        pid, given = e["id"], str(e.get("statement") or "").strip()
-        proposal = pending.get(pid, {})
-        text = _statement(given) if given else proposal.get("statement") if proposal.get("status") == "proposed" else ""
+        pid, given = e["id"], (e.get("statement") or "").strip()
+        proposal = pending.get(pid, {}) if pid in before_pending else {}
+        text = _statement(given or (proposal.get("statement") if proposal.get("status") == "proposed" else ""))
         if not proposal or not text or held(text, but=pid) or not _quoted(e["because"], norm):
             dropped()                           # a denied or missing settled text leaves the item pending
             continue

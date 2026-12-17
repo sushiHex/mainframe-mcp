@@ -3,6 +3,7 @@ projects are opened, only the main thread counts, and only complete records
 are consumed, so an append in progress is read on the next pass."""
 import json
 import sys
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -140,6 +141,20 @@ def test_only_a_top_level_cwd_names_the_session(tmp_path):
     (d / "spaced.jsonl").write_bytes(b'{"type": "user", "cwd": "C:/repos/a-b"}\n')
     dirs = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b", "a_b": "C:/repos/a_b"})
     assert {k: [p.name for p in v] for k, v in dirs.items()} == {"a-b": ["spaced.jsonl"], "a_b": ["nested.jsonl"]}
+
+
+def test_an_oversized_first_record_is_never_loaded_whole(tmp_path, monkeypatch):
+    """The budget bounds the bytes held, not only the records parsed."""
+    monkeypatch.setattr(source, "_HEAD", 64 * 1024)
+    p = tmp_path / "big.jsonl"
+    p.write_bytes(b'{"pad": "' + b"x" * (50 * source._HEAD) + b'"}\n{"cwd": "C:/repos/a"}\n')
+    tracemalloc.start()
+    try:
+        assert source.cwd_of(p) == ""
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * source._HEAD
 
 
 def test_an_unreadable_transcript_is_skipped_not_fatal(tmp_path, monkeypatch):

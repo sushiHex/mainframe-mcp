@@ -9,6 +9,7 @@ themselves are copied, scrubbed, for the labeller.
 The output holds session text: it must be a new directory outside any Git
 checkout, like `mainframe validate`'s.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -96,7 +97,11 @@ def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str =
             r = {"run": k, **_run(texts, session / f"run-{k}", extract_model, audit_model, call)}
             result[t.stem]["runs"].append(r)
             echo(json.dumps({"session": t.stem, **r}))
-    (out / "replay.json").write_text(json.dumps({"prompt_version": loop.PROMPT_VERSION, "extract_model": extract_model,
-                                                 "audit_model": audit_model, "result": result}, indent=1),
+    # The prompt version names the prompts; the loop's source names every rule
+    # applied to the replies, so two replays compare only when both match.
+    loop_sha256 = hashlib.sha256(Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    (out / "replay.json").write_text(json.dumps({"prompt_version": loop.PROMPT_VERSION, "loop_sha256": loop_sha256,
+                                                 "extract_model": extract_model, "audit_model": audit_model,
+                                                 "result": result}, indent=1),
                                      encoding="utf-8")
     return result

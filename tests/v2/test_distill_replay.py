@@ -1,12 +1,13 @@
 """`mainframe distill replay`: the distiller over whole transcripts, in shadow,
 for evaluation. Nothing is published; every reply is kept."""
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 from mainframe.adapters import cli
-from mainframe.distill import replay
+from mainframe.distill import loop, replay
 
 
 def rec(**fields):
@@ -68,6 +69,16 @@ def test_the_model_never_sees_a_secret_and_neither_does_the_summary_copy(tmp_pat
     replay.replay([t], tmp_path / "out", call=model)
     assert all("correct-horse" not in prompt for _, prompt in model.prompts)
     assert "correct-horse" not in (tmp_path / "out" / "s" / "summaries" / "summary-01.md").read_text(encoding="utf-8")
+
+
+def test_the_manifest_names_the_exact_state_machine(tmp_path):
+    """Two replays with the same prompt version but different rules must not
+    look alike: the loop's own source, line endings aside, is fingerprinted."""
+    t = transcript(tmp_path / "s.jsonl", ["one"])
+    replay.replay([t], tmp_path / "out", call=Model())
+    manifest = json.loads((tmp_path / "out" / "replay.json").read_text(encoding="utf-8"))
+    source_bytes = Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")
+    assert manifest["loop_sha256"] == hashlib.sha256(source_bytes).hexdigest()
 
 
 def test_first_limits_the_summaries(tmp_path):

@@ -60,6 +60,7 @@ def test_the_call_is_isolated_marked_and_fed_on_stdin(tmp_path, monkeypatch):
     assert argv[:3] == ["-p", "--model", "haiku"]
     for flag in ("--no-session-persistence", "--strict-mcp-config", "--system-prompt"):
         assert flag in argv
+    assert "--safe-mode" in argv            # no CLAUDE.md, user-level included; verified live, not by this fake
     assert argv[argv.index("--max-turns") + 1] == "1" and argv[argv.index("--setting-sources") + 1] == "project"
     assert argv[argv.index("--output-format") + 1] == "json"
     assert argv[argv.index("--tools") + 1] == ""                    # no built-in tool at all

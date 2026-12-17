@@ -2,10 +2,13 @@
 user's setup.
 
 A plain `claude -p` loads the user's CLAUDE.md, MCP servers and tools, and
-follows them; the distiller needs a pure text-in, JSON-out call. So it gets
-its own system prompt, no MCP servers, project settings only from an empty
-directory of its own, no tools, one turn and no session file. The marker in
-its environment makes the capture hook skip anything it fires.
+follows them; the distiller needs a pure text-in, JSON-out call that behaves
+the same on every machine. So it runs in safe mode, which loads no CLAUDE.md
+(the user's own included: an empty directory and project-only settings keep
+out only the project's), hooks, skills or MCP servers, with its own system
+prompt, no tools, one turn and no session file, from an empty directory of
+its own. The marker in its environment makes the capture hook skip anything
+it fires, should a hook run anyway.
 """
 import json
 import math
@@ -20,10 +23,12 @@ SYSTEM = "You are a precise information extractor. You never use tools; you answ
 
 
 def isolated_args(model: str) -> list[str]:
-    # `--tools ""` makes no built-in tool available at all (a deny list
-    # would miss any tool added later); `--strict-mcp-config` with no config
-    # loads no MCP server.
-    return ["-p", "--model", model, "--no-session-persistence", "--max-turns", "1",
+    # `--safe-mode` keeps every customization out, auth and model selection
+    # aside; it keeps the built-in tools, so `--tools ""` removes them all (a
+    # deny list would miss any tool added later). `--strict-mcp-config` with no
+    # config, and project-only settings, keep the same out should safe mode
+    # ever narrow.
+    return ["-p", "--model", model, "--safe-mode", "--no-session-persistence", "--max-turns", "1",
             "--system-prompt", SYSTEM, "--strict-mcp-config", "--setting-sources", "project",
             "--tools", "", "--output-format", "json"]
 
