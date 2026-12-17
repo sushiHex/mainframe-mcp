@@ -530,7 +530,27 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
     v.add_argument("--timeout", type=float, default=2400, help="maximum seconds for an indexing/visibility check")
     v.add_argument("--clients", default="", help="load phase client counts, e.g. 1,4,8 (default: no load phase)")
     v.add_argument("--load-seconds", type=float, default=30, help="closed-loop seconds per client count")
+    d = sub.add_parser("distill", help="the compaction distiller")
+    dsub = d.add_subparsers(dest="distill_cmd", required=True)
+    dr = dsub.add_parser("replay", help="distil transcripts' compaction summaries in shadow (nothing is "
+                                        "published) into a new directory outside Git, for evaluation")
+    dr.add_argument("transcripts", nargs="+", help="Claude Code session transcripts (.jsonl)")
+    dr.add_argument("--out", required=True, help="new directory outside Git; it will hold session text")
+    dr.add_argument("--runs", type=int, default=1, help="independent runs per transcript (default 1)")
+    dr.add_argument("--first", type=int, default=0, help="only the first N summaries (default: all)")
+    dr.add_argument("--extract-model", default="haiku")
+    dr.add_argument("--audit-model", default="sonnet")
     args = p.parse_args(argv)
+    if args.cmd == "distill":
+        # No config: replay reads only the transcripts it is given.
+        from mainframe.distill import replay
+        try:
+            result = replay.replay(args.transcripts, args.out, runs=args.runs, first=args.first,
+                                   extract_model=args.extract_model, audit_model=args.audit_model, echo=print)
+        except (ValueError, OSError) as e:
+            print(f"mainframe: replay refused ({e})", file=sys.stderr)
+            return 1
+        return 1 if any(r["error"] for s in result.values() for r in s["runs"]) else 0
     if args.cmd == "hook":
         # Before load_config: a hook runs inside session teardown, so even a
         # malformed config is a hook.log line there, never a traceback here.
