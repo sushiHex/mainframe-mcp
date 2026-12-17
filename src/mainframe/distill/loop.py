@@ -17,8 +17,10 @@ import re
 from typing import Callable
 
 # 6: the Phase 3b spike's iteration 6. .1: the auditor also reviews the
-# extractor's retirements, which in 6 left the live set unreviewed.
-PROMPT_VERSION = "6.1"
+# extractor's retirements, which in 6 left the live set unreviewed. .2: both
+# passes refuse what the 6.1 gate published most (one run's numbers, code
+# inventories, plans, one task's exceptions), and a fixed defect retires.
+PROMPT_VERSION = "6.2"
 
 EXTRACT = """You maintain DURABLE knowledge extracted from the compaction summaries of one long Claude Code session, for a private engineering knowledge base that future sessions search. You see one summary at a time, in order, plus the state carried from earlier summaries.
 
@@ -36,16 +38,16 @@ ITEM = {"kind": "decision" | "note", "status": "settled" | "proposed" | "open",
  "durable_because": "<why it stays true beyond this session>"}
 
 kind=decision: a design or process choice with its reason. kind=note: a verified fact, gotcha, root cause, test-design lesson or convention.
-status=settled: decided, verified or built. proposed: awaiting approval or not yet built. open: a known defect, gap or unresolved question. Mark status honestly; proposed and open items are kept aside and published only if a later summary settles them.
+status=settled: decided, verified or built. proposed: awaiting approval or not yet built; a plan, a next step, or work held, deferred or waiting on someone stays proposed until a later summary shows it done. open: a known defect, gap or unresolved question. Mark status honestly; proposed and open items are kept aside and published only if a later summary settles them.
 
 ADD knowledge that stays true after this session ends: architecture and design decisions, standing project conventions and policies, verified facts about tools and systems, root causes, test-design lessons.
-NEVER ADD: task progress or status; PR/commit/test-count status unless it is a decision's rationale; scratch paths; timing of current work; one-time permissions or authorizations ("merging was authorized", "do 1-5"); instructions or preferences about how the assistant itself should work (delegation, tone, elegance); anything with the same meaning as an ACCEPTED or PENDING item; any secret or credential. When unsure, omit.
+NEVER ADD: task progress or status; PR/commit/test-count status unless it is a decision's rationale; scratch paths; timing of current work; a measurement, score, count, size or duration from one run, build or test, unless it is a decision's rationale or a standing limit; a description of what code, a file, a graph or a config contains that gives no reason, rule, invariant or lesson; one-time permissions or authorizations ("merging was authorized", "do 1-5"); an exception, allowance or waiver granted for one task, PR or segment (state the standing rule without it; never write that a rule or limit "no longer applies" because one task was let past it); instructions or preferences about how the assistant itself should work (delegation, tone, elegance); anything with the same meaning as an ACCEPTED or PENDING item; any secret or credential. When unsure, omit.
 
-SWEEP: before answering, read the summary's fact-dense sections line by line (for example "Key facts", "Errors and fixes", "Problem solving", "Key technical concepts", "Decisions", and sections of completed or built work such as "Work completed", "Files and code sections", "Current state": a design choice that was BUILT is settled) and add each durable fact not already ACCEPTED or PENDING.
+SWEEP: before answering, read the summary's fact-dense sections line by line (for example "Key facts", "Errors and fixes", "Problem solving", "Key technical concepts", "Decisions", and sections of completed or built work such as "Work completed", "Files and code sections", "Current state": a design choice that was BUILT is settled) and add each durable fact not already ACCEPTED or PENDING. From code and file sections take the decision, invariant or lesson behind the code, never an inventory of what it contains.
 
 PROMOTE a PENDING item when THIS summary shows it was approved, adopted or built, even if it does not restate the item. Write its statement as it was finally settled: if the approved or built form differs from the pending text, state the settled form, never the proposal.
 REVISE an ACCEPTED item when THIS summary changes part of it but its core still holds.
-RETIRE an ACCEPTED item only when THIS summary contradicts its core claim (reversed, replaced, removed). A workaround, a narrower restatement, or text already present when the item was added is NOT a reason to retire.
+RETIRE an ACCEPTED item only when THIS summary contradicts its core claim (reversed, replaced, removed). A workaround, a narrower restatement, or text already present when the item was added is NOT a reason to retire. A defect, bug or gap stated as current is contradicted once THIS summary says it was fixed: RETIRE it, or REVISE it into its root cause or lesson if that still holds.
 
 ACCEPTED:
 {accepted}
@@ -65,11 +67,11 @@ Return ONLY a JSON object (no prose, no code fence):
  "revise": [{"id": "<LIVE id>", "statement": "<what is still true, self-contained>", "because": "<a quote from SUMMARY>"}],
  "retire": [{"id": "<LIVE id>", "because": "<a quote from SUMMARY>"}]}
 
-REJECT a ROUND item when its statement is not supported by SUMMARY, contradicts SUMMARY, describes something SUMMARY shows as still open, pending or unbuilt, is task status or progress, a one-time permission, or a preference about how the assistant works. Never REJECT an approved design principle, standing rule or policy.
+REJECT a ROUND item when its statement is not supported by SUMMARY, contradicts SUMMARY, describes something SUMMARY shows as still open, pending, planned, held or unbuilt, is task status or progress, a measurement or count from one run, build or test, a description of code or config that gives no reason, rule or lesson, a one-time permission, an exception or allowance for one task stated as a rule, or a preference about how the assistant works. Never REJECT an approved design principle, standing rule or policy.
 RESTORE a RETIRED item when its quote does not show that the item's own claim is false now, by the RETIRE test below.
 
 Check EVERY live item against SUMMARY, and for each ask: read today, is the item's own claim FALSE?
-- RETIRE only when the claim itself is now false: SUMMARY says it was reversed or overturned, or the claim is ABOUT a component being current (how it works, what it does) and SUMMARY says that component was removed or replaced. Quote the SUMMARY text that shows it.
+- RETIRE only when the claim itself is now false: SUMMARY says it was reversed or overturned, or the claim is ABOUT a component being current (how it works, what it does) and SUMMARY says that component was removed or replaced, or the claim states a defect, bug or gap as current and SUMMARY says it was fixed. Quote the SUMMARY text that shows it.
 - REVISE when the core still holds but part is outdated, e.g. it names a removed component while its lesson, rule or invariant carries over to the successor. Write what is still true.
 - LEAVE it when its claim does not depend on the removed or changed thing. A fact about an external tool, library, SDK, vendor or hardware stays true when our component that used it is removed. A root cause or test-design lesson stays true after its fix. Silence is not contradiction: summaries drop old detail.
 
