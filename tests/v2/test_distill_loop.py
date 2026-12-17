@@ -363,6 +363,58 @@ def retired_section(audit) -> str:
     return audit.prompts[0].split("RETIRED:")[1].split("LIVE:")[0]
 
 
+def round_section(audit) -> list:
+    return json.loads(audit.prompts[0].split("ROUND:")[1].split("RETIRED:")[0])
+
+
+def test_the_auditor_sees_what_a_reject_would_put_back_and_each_change_with_its_evidence():
+    """A reject of a revise republishes the old statement: the auditor must see
+    it to know whether rejecting is enough or the item must go."""
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    _, _, _, audit = run(state, {"revise": [{"id": "A001", "statement": "Debounce is 2 s.",
+                                             "because": "debounces file events"}],
+                                 "add": [RESCAN]}, n=2)
+    assert round_section(audit) == [
+        {"id": "A002", "statement": RESCAN["statement"], "evidence": RESCAN["evidence"]},
+        {"id": "A001", "statement": "Debounce is 2 s.", "evidence": "debounces file events",
+         "was": WATCHER["statement"]}]
+
+
+def test_the_extractor_sees_whether_a_pending_item_is_a_proposal_or_an_open_question():
+    state, *_ = run(loop.new_state(), {"add": [
+        item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed"),
+        item("Why rescan fails is unknown.", "rescan reconciles the index", status="open")]})
+    _, _, extract, _ = run(state, {}, n=2)
+    pending = json.loads(extract.prompts[0].split("PENDING:")[1].split("SUMMARY:")[0])
+    assert [(p["id"], p["status"]) for p in pending] == [("P001", "proposed"), ("P002", "open")]
+
+
+def test_a_statement_with_a_lone_surrogate_fails_the_round_instead_of_the_state_file():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    with pytest.raises(loop.BadReply):
+        run(state, '{"add": [{"kind": "note", "status": "settled", "statement": "x \\ud800 y", '
+                   '"evidence": "debounces file events"}]}', n=2)
+
+
+def test_an_op_that_is_itself_dropped_does_not_use_up_the_item():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    later, report, _, _ = run(state, {}, {
+        "revise": [{"id": "A001", "statement": "Debounce is 9 s.", "because": "not in the summary at all"}],
+        "retire": [{"id": "A001", "because": "debounces file events"}]}, n=2)
+    assert "A001" not in later["accepted"] and report["retired"] == 1 and report["dropped"] == 1
+
+
+def test_every_further_op_on_a_disposed_item_is_dropped_once():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    gone, *_ = run(state, {"retire": [{"id": "A001", "because": "debounces file events"}]}, n=2)
+    back, report, _, _ = run(state, {"retire": [{"id": "A001", "because": "debounces file events"}]}, {
+        "restore": [{"id": "A001", "why": "unrelated"}],
+        "revise": [{"id": "A001", "statement": "Debounce is 9 s.", "because": "debounces file events"}],
+        "retire": [{"id": "A001", "because": "debounces file events"}]}, n=2)
+    assert back["accepted"]["A001"] == state["accepted"]["A001"] and report["restored"] == 1
+    assert report["dropped"] == 2 and report["revised"] == 0 and not gone["accepted"]
+
+
 def test_retiring_an_item_changed_this_round_retires_it_as_it_was_and_restore_publishes_that():
     """The retirement wins over the round's change to the same item: RETIRED
     shows the item as it was live, and a restore publishes exactly that, so the

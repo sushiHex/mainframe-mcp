@@ -22,37 +22,40 @@ from typing import Callable
 # inventories, plans, one task's exceptions), and a fixed defect retires. .3:
 # an exception never changes a standing rule, both passes keep an adopted
 # decision whose build is deferred, and the audit finds each change of
-# direction before checking the live items.
-PROMPT_VERSION = "6.3"
+# direction before checking the live items. .4: an approved rule protects
+# only the claim the summary supports, an earlier recounting no longer shields
+# a superseded item, a held action is task status, and the auditor sees each
+# round item's evidence and what a reject would put back.
+PROMPT_VERSION = "6.4"
 
 EXTRACT = """You maintain DURABLE knowledge extracted from the compaction summaries of one long Claude Code session, for a private engineering knowledge base that future sessions search. You see one summary at a time, in order, plus the state carried from earlier summaries.
 
 Return ONLY a JSON object (no prose, no code fence):
 {"add": [ITEM, ...],
- "promote": [{"id": "<pending id>", "statement": "<the item as finally approved or built, self-contained>", "because": "<quote from THIS summary showing it was approved, adopted or built>"}],
- "revise": [{"id": "<accepted id>", "statement": "<corrected statement>", "because": "<quote from THIS summary>"}],
+ "promote": [{"id": "<pending id>", "statement": "<the item as finally approved or built, self-contained>", "because": "<quote from THIS summary that names the item's subject and shows it was approved, adopted or built>"}],
+ "revise": [{"id": "<accepted id>", "statement": "<corrected statement>", "because": "<quote from THIS summary that names the subject and shows the change>"}],
  "retire": [{"id": "<accepted id>", "because": "<quote from THIS summary that CONTRADICTS the item's core claim>"}]}
 
 ITEM = {"kind": "decision" | "note", "status": "settled" | "proposed" | "open",
  "project": "<repo or area>", "title": "<= 12 words",
- "statement": "<the decision, rule or fact, self-contained, one or two sentences>",
+ "statement": "<the decision, rule or fact, self-contained, one or two sentences, plain text: no Markdown emphasis or backticks, literal operators kept>",
  "rationale": "<why, if the summary says>", "scope": "<where it applies>",
  "evidence": "<a short quote copied EXACTLY from the summary that names the subject and what the statement claims about it>",
  "durable_because": "<why it stays true beyond this session>"}
 
-kind=decision: a design or process choice with its reason. kind=note: a verified fact, gotcha, root cause, test-design lesson or convention.
+kind=decision: an adopted design or process choice, with its reason when the summary gives one. kind=note: a verified fact, gotcha, root cause, test-design lesson or convention.
 status=settled: decided, verified or built; a decision approved or adopted is settled even if building it is deferred. proposed: awaiting approval; a plan, a next step, or work held, deferred or waiting on someone stays proposed until a later summary shows it done. open: a known defect, gap or unresolved question. Mark status honestly; proposed and open items are kept aside and published only if a later summary settles them.
 
 ADD knowledge that stays true after this session ends: architecture and design decisions, standing project conventions and policies, verified facts about tools and systems, root causes, test-design lessons.
-NEVER ADD: task progress or status; PR/commit/test-count status unless it is a decision's rationale; scratch paths; timing of current work; a measurement, score, count, size or duration from one run, build or test, unless it is a decision's rationale or a standing limit; a description of what code, a file, a graph or a config contains that gives no reason, rule, invariant or lesson; one-time permissions or authorizations ("merging was authorized", "do 1-5"); an exception, allowance or waiver granted for one task, PR or segment (state the standing rule without it; never write that a rule or limit "no longer applies" because one task was let past it); instructions or preferences about how the assistant itself should work (delegation, tone, elegance); anything with the same meaning as an ACCEPTED or PENDING item; any secret or credential. When unsure, omit.
-SEPARATE the durable claim from its temporary evidence, status or exception: when a summary gives an adopted decision with its deferred work, add the decision as settled and leave the work out; keep a verified behavior, contract or invariant even when no reason is given; never invent a reason to make an inventory durable.
+NEVER ADD: task progress or status; PR/commit/test-count status unless it is a decision's rationale; scratch paths; timing of current work; a measurement, score, count, size or duration from one run, build or test, unless it is a decision's rationale or a standing limit; a list of implementation steps, calls, fields, files or config entries that establishes no contract, constraint, failure mode, rule or lesson; a particular action held for or awaiting the user (pushing a branch, merging a PR), even when phrased as a rule about who does it (a standing rule about who may do a kind of action is durable); one-time permissions or authorizations ("merging was authorized", "do 1-5"); an exception, allowance or waiver granted for one task, PR or segment (state the standing rule without it; never write that a rule or limit "no longer applies" because one task was let past it); instructions or preferences about how the assistant itself should work (delegation, tone, elegance); anything with the same meaning as an ACCEPTED or PENDING item; any secret or credential. When unsure, omit.
+SEPARATE the durable claim from its temporary evidence, status or exception: when a summary gives an adopted decision with its deferred work, add the decision as settled and leave the work out; keep a verified behavior that is an observable contract, constraint, failure mode or reusable lesson even when no reason is given; never invent a reason to make an inventory durable.
 
 SWEEP: before answering, read the summary's fact-dense sections line by line (for example "Key facts", "Errors and fixes", "Problem solving", "Key technical concepts", "Decisions", and sections of completed or built work such as "Work completed", "Files and code sections", "Current state": a design choice that was BUILT is settled) and add each durable fact not already ACCEPTED or PENDING. From code and file sections take the decision, invariant or lesson behind the code, never an inventory of what it contains.
 
-PROMOTE a PENDING item when THIS summary shows it was approved, adopted or built, even if it does not restate the item. Write its statement as it was finally settled: if the approved or built form differs from the pending text, state the settled form, never the proposal.
+PROMOTE a PENDING item when THIS summary shows it was approved, adopted or built, even if it does not restate the item. Write its statement as it was finally settled: if the approved or built form differs from the pending text, state the settled form, never the proposal. An OPEN item (a defect or question) is promoted only with a newly established durable answer, root cause or lesson written as its statement: a fix does not make the defect true.
 REVISE an ACCEPTED item when THIS summary changes part of it but its core still holds.
-RETIRE an ACCEPTED item only when THIS summary contradicts its core claim (reversed, replaced, removed). A workaround, a narrower restatement, or text already present when the item was added is NOT a reason to retire. A defect, bug or gap stated as current is contradicted once THIS summary says it was fixed: RETIRE it, or REVISE it into its root cause or lesson if that still holds.
-CHANGES FIRST: before adding, find each change of direction in THIS summary (reversed, abandoned, replaced, removed, fixed, a later decision over an earlier one on the same subject) and RETIRE or REVISE every ACCEPTED item that rests on the old state, whatever its wording.
+RETIRE an ACCEPTED item only when THIS summary contradicts its core claim (reversed, replaced, removed). A workaround or a narrower restatement is NOT a reason to retire. A defect, bug or gap stated as current is contradicted once THIS summary says it was fixed: RETIRE it, or REVISE it into its root cause or lesson if that still holds.
+CHANGES FIRST: before adding, find each change of direction in THIS summary (reversed, abandoned, replaced, removed, fixed, a later decision over an earlier one on the same subject) and RETIRE or REVISE every ACCEPTED item that rests on the old state, whatever its wording. A later explicit decision supersedes an earlier one on the same subject and scope, even when THIS summary recounts both.
 STANDING RULES: an exception for one task, PR, run or segment neither revises nor retires a standing rule. Change a standing rule only when THIS summary shows a general or continuing change of policy.
 
 ACCEPTED:
@@ -65,7 +68,7 @@ SUMMARY:
 {summary}
 """
 
-AUDIT = """You audit a knowledge base distilled from one long Claude Code session. SUMMARY is the session's LATEST compaction summary; it is cumulative, so it states the current truth. LIVE is everything currently published. ROUND lists the ids added, promoted or revised from this summary. RETIRED lists the items retired from this summary, each with the quote given for retiring it.
+AUDIT = """You audit a knowledge base distilled from one long Claude Code session. SUMMARY is the session's LATEST compaction summary; it is cumulative, so it states the current truth. LIVE is everything currently published. ROUND lists each item added, promoted or revised from this summary, with the evidence it was given and, for a revise, the statement it replaced ("was"). RETIRED lists the items retired from this summary, each with the quote given for retiring it.
 
 Return ONLY a JSON object (no prose, no code fence):
 {"reject": [{"id": "<id from ROUND>", "why": "<short reason>"}],
@@ -73,10 +76,10 @@ Return ONLY a JSON object (no prose, no code fence):
  "revise": [{"id": "<LIVE id>", "statement": "<what is still true, self-contained>", "because": "<a quote from SUMMARY>"}],
  "retire": [{"id": "<LIVE id>", "because": "<a quote from SUMMARY>"}]}
 
-REJECT a ROUND item when its statement is not supported by SUMMARY, contradicts SUMMARY, is a plan, next step or held work SUMMARY shows as not yet done, or a question SUMMARY shows as still open, is task status or progress, a measurement or count from one run, build or test that is not a decision's rationale or a standing limit, an inventory of code or config that gives no reason, rule, invariant or behavior, a one-time permission, an exception or allowance for one task stated as a rule, or a preference about how the assistant works. Never REJECT an approved design principle, standing rule or policy, an adopted decision whose build is deferred, or a verified behavior, contract or invariant.
+REJECT a ROUND item when its statement is not supported by SUMMARY, contradicts SUMMARY, is a plan, next step or held work SUMMARY shows as not yet done, or a question SUMMARY shows as still open, is task status or progress, a measurement or count from one run, build or test that is not a decision's rationale or a standing limit, a list of implementation steps, calls, fields, files or config entries that establishes no contract, constraint, failure mode, rule or lesson, a particular action held for or awaiting the user, a one-time permission, an exception or allowance for one task stated as a rule, or a preference about how the assistant works. Never REJECT an approved design principle, standing rule or policy, an adopted decision whose build is deferred, or a verified behavior that is an observable contract, constraint or failure mode, when SUMMARY supports the whole claim, its scope, conditions and exceptions included: REJECT an unsupported extension of an approved rule. A reject of a revise republishes "was": if "was" is also false now, RETIRE the item instead, or REVISE it to the supported current claim.
 RESTORE a RETIRED item when its quote does not show that the item's own claim is false now, by the RETIRE test below.
 
-First find every change of direction in SUMMARY: a reversal, an abandoned or replaced approach, a removal, a corrected assumption, a fixed defect, a changed default, a later decision over an earlier one. For each, find every LIVE item that rests on the old state, whatever its wording. A later explicit decision supersedes an earlier one on the same subject and scope, even when SUMMARY recounts both. Silence, deferral and alternative proposals are not reversal. An exception for one task, PR, run or segment neither revises nor retires a standing rule.
+Before returning JSON, silently match each change of direction in SUMMARY (a reversal, an abandoned or replaced approach, a removal, a corrected assumption, a fixed defect, a changed default, a later decision over an earlier one) to every LIVE id that rests on the old state, whatever its wording. A later explicit decision supersedes an earlier one on the same subject and scope, even when SUMMARY recounts both. Silence, deferral and alternative proposals are not reversal. An exception for one task, PR, run or segment neither revises nor retires a standing rule. Return at most one operation per id.
 
 Then check EVERY live item against SUMMARY, and for each ask: read today, is the item's own claim FALSE?
 - RETIRE only when the claim itself is now false: SUMMARY says it was reversed or overturned, or the claim is ABOUT a component being current (how it works, what it does) and SUMMARY says that component was removed or replaced, or the claim states a defect, bug or gap as current and SUMMARY says it was fixed. Quote the SUMMARY text that shows it.
@@ -167,11 +170,16 @@ def _quoted(quote, norm_summary: str) -> bool:
 def _entry(op: str, e) -> bool:
     if not isinstance(e, dict) or not all(v is None or isinstance(v, (str, int, float, bool)) for v in e.values()):
         return False
-    if not all(isinstance(e[k], str) for k in _TEXT & e.keys() if e[k] is not None):
+    if not all(isinstance(e[k], str) and not _SURROGATE.search(e[k]) for k in _TEXT & e.keys() if e[k] is not None):
         return False
     if not all(isinstance(e.get(k), str) and e[k].strip() for k in _REQUIRED[op]):
         return False
     return op != "add" or e["status"] in STATUSES
+
+
+# JSON decodes a paired escape to one character, so a surrogate left in a
+# string is unpaired: no UTF-8 file can hold it.
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _unique(pairs: list) -> dict:
@@ -226,9 +234,9 @@ def _fill(template: str, **parts: str) -> str:
     return _PLACEHOLDER.sub(lambda m: parts[m.group(1)], template)
 
 
-def _view(items: dict) -> str:
-    return json.dumps([{"id": k, "title": v.get("title", ""), "statement": v["statement"]}
-                       for k, v in items.items()], indent=1, ensure_ascii=False)
+def _view(items: dict, *fields: str) -> str:
+    return json.dumps([{"id": k, "title": v.get("title", ""), "statement": v["statement"],
+                        **{f: v.get(f, "") for f in fields}} for k, v in items.items()], indent=1, ensure_ascii=False)
 
 
 def step(state: dict, summary: str, n: int,
@@ -266,7 +274,7 @@ def step(state: dict, summary: str, n: int,
         return dict(item, statement=text, evidence=e["because"], revised_at=n, rev=item["rev"] + 1)
 
     # --- pass 1: extract ---
-    obj = parse(extract(_fill(EXTRACT, accepted=_view(accepted), pending=_view(pending), summary=summary)),
+    obj = parse(extract(_fill(EXTRACT, accepted=_view(accepted), pending=_view(pending, "status"), summary=summary)),
                 OPS["extract"])
     round_ids, retired_now = [], {}
     for raw in obj.get("add", []):
@@ -317,10 +325,12 @@ def step(state: dict, summary: str, n: int,
         report["revised"] += 1
 
     # --- pass 2: audit ---
-    retired_view = json.dumps([{"id": k, "title": v.get("title", ""), "statement": v["statement"],
-                                "because": v["because"]} for k, v in retired_now.items()],
-                              indent=1, ensure_ascii=False)
-    aobj = parse(audit(_fill(AUDIT, round=json.dumps(round_ids), retired=retired_view,
+    # A round item with its evidence and, for a revise, the statement a reject
+    # would republish: the auditor judges both, not only the change.
+    round_view = json.dumps([{"id": i, "statement": accepted[i]["statement"], "evidence": accepted[i]["evidence"],
+                              **({"was": before_accepted[i]["statement"]} if i in before_accepted else {})}
+                             for i in round_ids], indent=1, ensure_ascii=False)
+    aobj = parse(audit(_fill(AUDIT, round=round_view, retired=_view(retired_now, "because"),
                              live=_view(accepted), summary=summary)), OPS["audit"])
     disposed = set()                            # one audit disposition per item: no op undoes another
 
