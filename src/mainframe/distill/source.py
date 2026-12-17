@@ -18,9 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _MARK = b"isCompactSummary"
-_TAIL = 4096                        # bytes before the offset that fingerprint what was consumed
-_HEAD = 1024 * 1024                 # where a transcript's cwd is looked for
-_CWD = re.compile(rb'"cwd":("(?:[^"\\]|\\.)*")')
+_EDGE = 4096                        # bytes at the start and before the offset that fingerprint what was consumed
+_HEAD = 8 * 1024 * 1024             # how far into a transcript its cwd is looked for
 
 
 class TranscriptChanged(Exception):
@@ -38,9 +37,12 @@ class Summary:
 @dataclass(frozen=True)
 class Cursor:
     """How far a transcript has been read: the offset just past the last
-    complete record, a fingerprint of the bytes before it, and the uuids of the
-    summaries already yielded. Persist it together with the state it produced."""
+    complete record, fingerprints of the consumed bytes' first and last 4 KiB,
+    and the uuids of the summaries already yielded. Persist it together with
+    the state it produced. Claude Code only appends, so an edit strictly between
+    the two fingerprinted ends is the one change that goes unseen."""
     offset: int = 0
+    head: str = ""
     tail: str = ""
     seen: frozenset = frozenset()
 
@@ -55,15 +57,24 @@ def encode(path) -> str:
 
 
 def cwd_of(path) -> str:
-    """The session's working directory: the first `cwd` field near the start of
-    the transcript, even inside a record longer than the window; "" if none."""
+    """The session's working directory: the first record's own top-level
+    `cwd` (never one nested in a tool result), within the first 8 MiB; "" if
+    none."""
+    read = 0
     with open(path, "rb") as f:
-        m = _CWD.search(f.read(_HEAD))
-    try:
-        cwd = json.loads(m.group(1)) if m else ""
-    except ValueError:
-        return ""
-    return cwd if isinstance(cwd, str) else ""
+        for line in f:
+            read += len(line)
+            if read > _HEAD or not line.endswith(b"\n"):
+                break
+            if b'"cwd"' not in line:
+                continue
+            try:
+                cwd = json.loads(line).get("cwd")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(cwd, str) and cwd:
+                return cwd
+    return ""
 
 
 def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
@@ -95,10 +106,13 @@ def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
     return out
 
 
-def _fingerprint(f, offset: int) -> str:
-    start = max(0, offset - _TAIL)
+def _fingerprint(f, start: int, end: int) -> str:
     f.seek(start)
-    return hashlib.sha256(f.read(offset - start)).hexdigest()[:16]
+    return hashlib.sha256(f.read(end - start)).hexdigest()[:16]
+
+
+def _edges(f, offset: int) -> tuple[str, str]:
+    return _fingerprint(f, 0, min(offset, _EDGE)), _fingerprint(f, max(0, offset - _EDGE), offset)
 
 
 def _text(rec: dict) -> str:
@@ -118,7 +132,7 @@ def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Curs
     found, seen, offset = [], set(cursor.seen), cursor.offset
     with open(path, "rb") as f:
         size = f.seek(0, 2)
-        if offset and (size < offset or _fingerprint(f, offset) != cursor.tail):
+        if offset and (size < offset or _edges(f, offset) != (cursor.head, cursor.tail)):
             raise TranscriptChanged(f"{path}: the {offset} bytes already consumed changed")
         f.seek(offset)
         for line in f:
@@ -137,4 +151,4 @@ def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Curs
             if uuid and uuid not in seen and text.strip():
                 seen.add(uuid)
                 found.append(Summary(uuid, str(rec.get("timestamp") or ""), text))
-        return found, Cursor(offset, _fingerprint(f, offset), frozenset(seen))
+        return found, Cursor(offset, *_edges(f, offset), frozenset(seen))

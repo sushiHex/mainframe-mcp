@@ -2,6 +2,9 @@
 `claude -p`, marked so its own hooks never capture."""
 import json
 import sys
+from pathlib import Path
+
+import pytest
 
 from mainframe.distill import CHILD_ENV, runner
 
@@ -9,10 +12,17 @@ FAKE = r'''
 import json, os, sys
 prompt = sys.stdin.read()
 with open(os.environ["FAKE_LOG"], "w", encoding="utf-8") as f:
-    json.dump({"argv": sys.argv[1:], "marker": os.environ.get("MAINFRAME_DISTILLER"), "prompt": prompt}, f)
+    json.dump({"argv": sys.argv[1:], "marker": os.environ.get("MAINFRAME_DISTILLER"), "prompt": prompt,
+               "cwd": os.getcwd(), "cwd_entries": os.listdir(".")}, f)
 mode = os.environ.get("FAKE_MODE", "ok")
 envelope = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.0123}
-if mode == "ok":
+if mode.startswith("cost="):
+    sys.stdout.write('{"type": "result", "subtype": "success", "is_error": false, "result": "{}", '
+                     '"total_cost_usd": ' + mode[5:] + '}')
+elif mode == "badbytes":
+    sys.stdout.flush()
+    sys.stdout.buffer.write(b'{"type": "result", "subtype": "success", "result": "\xff{}"}')
+elif mode == "ok":
     print(json.dumps(dict(envelope, result="{\"add\": []}")))
 elif mode == "garbage":
     print("not json")
@@ -68,6 +78,30 @@ def test_an_unreadable_cost_is_zero_not_a_crash(tmp_path, monkeypatch):
     command, _ = fake(tmp_path, monkeypatch, "badcost")
     assert runner.claude_call("haiku", "p", command=command) == {"ok": True, "text": "{}", "cost_usd": 0.0,
                                                                   "error": ""}
+
+
+@pytest.mark.parametrize("cost", ['"0.0123"', "true", "1e999", "-1", "1" + "0" * 400])
+def test_only_a_finite_non_negative_number_is_a_cost(tmp_path, monkeypatch, cost):
+    command, _ = fake(tmp_path, monkeypatch, "cost=" + cost)
+    r = runner.claude_call("haiku", "p", command=command)
+    assert r["ok"] and r["cost_usd"] == 0.0
+
+
+def test_output_that_is_not_utf8_is_a_failure_not_a_crash(tmp_path, monkeypatch):
+    command, _ = fake(tmp_path, monkeypatch, "badbytes")
+    r = runner.claude_call("haiku", "p", command=command)
+    assert isinstance(r, dict) and not r["ok"] and "UTF-8" in r["error"]
+
+
+def test_the_child_runs_in_an_empty_directory_of_its_own(tmp_path, monkeypatch):
+    """No CLAUDE.md, settings or repository is ever beside the child, whatever
+    directory the daemon was started from."""
+    (tmp_path / "CLAUDE.md").write_text("project instructions", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    command, log = fake(tmp_path, monkeypatch)
+    runner.claude_call("haiku", "p", command=command)
+    seen = json.loads(log.read_text(encoding="utf-8"))
+    assert Path(seen["cwd"]).resolve() != tmp_path.resolve() and seen["cwd_entries"] == []
 
 
 def test_a_timeout_is_a_failure(tmp_path, monkeypatch):

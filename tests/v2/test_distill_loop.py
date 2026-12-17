@@ -189,6 +189,14 @@ def test_an_empty_object_is_a_valid_no_op_and_a_fenced_object_is_read():
     assert report["added"] == 1
 
 
+def test_the_report_counts_proposals_added_this_round():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
+    state, report, _, _ = run(loop.new_state(), {"add": [proposal]})
+    assert report["proposed"] == 1
+    _, report, _, _ = run(state, {}, n=2)
+    assert report["proposed"] == 0
+
+
 def test_every_op_that_is_not_applied_is_counted_as_dropped():
     state, *_ = run(loop.new_state(), {"add": [WATCHER]})
     _, report, _, _ = run(state, {"retire": [{"id": "A001", "because": "retries"}],       # quote too short
@@ -202,6 +210,51 @@ def test_a_quote_too_short_to_locate_anything_is_not_evidence():
     assert not state["accepted"] and report["dropped"] == 1
 
 
+@pytest.mark.parametrize("evidence, ok", [
+    ("The cache TTL is 50 minutes", True),
+    ("The cache TTL is 5", False),                                   # a prefix of 50 is not a quote of 5
+    ("he cache TTL is 50", False),                                   # nor is a word cut at the start
+    ("Retry delay is 2*60 seconds", True),
+    ("Retry delay is 260 seconds", False),                           # an operator is not emphasis
+    ("the *warm* cache", True),
+    ("the warm cache", True),                                        # emphasis is
+])
+def test_a_quote_must_match_whole_words_and_keeps_operators(evidence, ok):
+    summary = "The cache TTL is 50 minutes. Retry delay is 2*60 seconds for the *warm* cache."
+    state, *_ = run(loop.new_state(), {"add": [item("A cache fact.", evidence)]}, summary=summary)
+    assert bool(state["accepted"]) is ok
+
+
+@pytest.mark.parametrize("reply", [
+    {"restore": [{"item_id": "A001", "why": "unrelated"}]},          # a veto that names nothing
+    {"reject": [{"why": "unsupported"}]},
+    {"revise": [{"id": "A001", "because": "debounces file events"}]},
+    {"retire": [{"id": "A001"}]},
+])
+def test_an_audit_op_missing_a_required_field_fails_the_round(reply):
+    state, *_ = run(loop.new_state(), {"add": [WATCHER]})
+    with pytest.raises(loop.BadReply):
+        run(state, {"retire": [{"id": "A001", "because": "debounces file events"}]}, reply, n=2)
+
+
+@pytest.mark.parametrize("add", [
+    {"statement": "x", "evidence": "debounces file events"},                       # no status
+    dict(WATCHER, status="done"),                                                  # not a status
+    {"status": "settled", "evidence": "debounces file events"},                    # no statement
+])
+def test_an_add_missing_a_required_field_or_with_an_unknown_status_fails_the_round(add):
+    with pytest.raises(loop.BadReply):
+        run(loop.new_state(), {"add": [add]})
+
+
+def test_a_statement_already_live_is_not_added_or_revised_into_a_duplicate():
+    state, *_ = run(loop.new_state(), {"add": [WATCHER, RESCAN]})
+    later, report, _, _ = run(state, {
+        "add": [dict(WATCHER, statement="the watcher debounces file events for 2 seconds. ")],
+        "revise": [{"id": "A002", "statement": WATCHER["statement"], "because": "rescan reconciles the index"}]}, n=2)
+    assert later["accepted"] == state["accepted"] and report["dropped"] == 2
+
+
 def test_a_rejected_change_to_a_promoted_item_restores_the_pending_item_exactly():
     proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
     state, *_ = run(loop.new_state(), {"add": [proposal]})
@@ -212,17 +265,42 @@ def test_a_rejected_change_to_a_promoted_item_restores_the_pending_item_exactly(
     assert state["pending"]["P001"] == original and not state["accepted"]
 
 
-def test_a_restore_publishes_exactly_the_statement_the_auditor_was_shown():
-    """Revise, then retire, then restore: the auditor judged the revised text,
-    so the revised text is what goes live, never a version it did not see."""
+def retired_section(audit) -> str:
+    return audit.prompts[0].split("RETIRED:")[1].split("LIVE:")[0]
+
+
+def test_retiring_an_item_changed_this_round_retires_it_as_it_was_and_restore_publishes_that():
+    """The retirement wins over the round's change to the same item: RETIRED
+    shows the item as it was live, and a restore publishes exactly that, so the
+    auditor judges what it restores and no unreviewed change slips through."""
     state, *_ = run(loop.new_state(), {"add": [WATCHER]})
-    revised = "The watcher debounces file events, then indexes."
-    state, _, _, audit = run(state, {"revise": [{"id": "A001", "statement": revised, "because": "debounces file"}],
-                                     "retire": [{"id": "A001", "because": "debounces file events"}]},
-                             {"restore": [{"id": "A001", "why": "still true"}]}, n=2)
-    assert revised in audit.prompts[0].split("RETIRED:")[1].split("LIVE:")[0]
-    a = state["accepted"]["A001"]
-    assert (a["statement"], a["rev"]) == (revised, 2) and "retired_at" not in a and not state["retired"]
+    original = copy.deepcopy(state["accepted"]["A001"])
+    change = {"revise": [{"id": "A001", "statement": "Debounce is 60 s.", "because": "debounces file"}],
+              "retire": [{"id": "A001", "because": "debounces file events"}]}
+    gone, report, _, audit = run(state, change, n=2)
+    assert WATCHER["statement"] in retired_section(audit) and "60 s" not in audit.prompts[0]
+    assert gone["retired"][0]["statement"] == WATCHER["statement"] and report["revised"] == 0
+    back, report, _, _ = run(state, change, {"restore": [{"id": "A001", "why": "unrelated removal"}]}, n=2)
+    assert back["accepted"]["A001"] == original and report["restored"] == 1
+
+
+def test_the_extractor_retires_only_what_was_accepted_before_the_round():
+    proposal = item("The scheduler should retry a failed rescan.", "retries a failed rescan", status="proposed")
+    state, *_ = run(loop.new_state(), {"add": [proposal]})
+    later, report, _, _ = run(state, {"add": [WATCHER], "promote": [{"id": "P001", "because": "retries a failed"}],
+                                      "retire": [{"id": "A001", "because": "debounces file events"},
+                                                 {"id": "P001", "because": "retries a failed rescan"}]}, n=2)
+    assert set(later["accepted"]) == {"A001", "P001"} and not later["retired"]
+    assert report["dropped"] == 2 and report["added"] == report["promoted"] == 1
+
+
+def test_a_blank_promote_publishes_a_proposal_but_never_an_open_defect():
+    """A built proposal can go live as written; a fixed defect's text states the
+    defect, so promoting it needs the settled statement."""
+    open_item = item("Reports are stale after a restart.", "retries a failed rescan", status="open")
+    state, *_ = run(loop.new_state(), {"add": [open_item]})
+    state, report, _, _ = run(state, {"promote": [{"id": "P001", "because": "retries a failed rescan"}]}, n=2)
+    assert "P001" in state["pending"] and not state["accepted"] and report["dropped"] == 1
 
 
 def test_a_promote_whose_settled_text_is_denied_stays_pending():
@@ -261,6 +339,11 @@ def test_a_revise_that_changes_nothing_keeps_the_revision():
     "Claude can now force-push the branch.",
     "Go ahead and merge PR 12.",
     "Do 1-5.",
+    "Do 1–5 now, once.",
+    "OK to push this branch once.",
+    "The user gave permission to merge PR 12.",
+    "Merge PR #12 approved by user.",
+    "The user approved v2.1 for release.",
 ])
 def test_the_authorization_backstop_drops_every_one_time_grant(statement):
     assert loop._statement(statement) == ""
@@ -272,6 +355,9 @@ def test_the_authorization_backstop_drops_every_one_time_grant(statement):
     "Contributors need permission to push to main.",
     "Never grant permission to delete production data.",
     "Moving a file needs write permission on both directories.",
+    "Direct pushes are not allowed.",
+    "Never merge a PR that is not approved.",
+    "Approved snapshots are deleted after 30 days.",
 ])
 def test_the_authorization_backstop_keeps_what_grants_nothing(statement):
     assert loop._statement(statement) == statement

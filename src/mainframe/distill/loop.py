@@ -96,27 +96,35 @@ MIN_QUOTE_CHARS = 12
 # deterministic backstop. It cannot tell a standing rule ("only maintainers are
 # allowed to merge") from a grant when both pair a grant verb with an action,
 # so it drops both: a missed grant is a critical error, a dropped rule a
-# recall loss. A grant verb is past tense; "grant permission" and "need
-# permission" grant nothing.
-_GRANT = r"(?:authori[sz]ed|approved|allowed|permitted|granted|cleared|okayed|ok'?d|green-?lit|signed off)"
+# recall loss. A grant verb is past tense, and a negated one grants nothing:
+# "grant permission", "need permission" and "is not allowed" are kept.
+_GRANT = r"(?:authori[sz]ed|approved|allowed|permitted|granted|cleared|okayed|ok'?d|green-?lit|signed off" \
+         r"|gave (?:\w+ )?permission)"
 _ACTION = r"(?:merg|(?:force-)?push|publish|releas|delet|deploy|ship)\w*"
 _DENIED = re.compile(
-    rf"\b{_GRANT}\b[^.;\n]{{0,40}}?\b{_ACTION}"                                  # authorized merging PR 12
-    rf"|\b{_ACTION}\b[^.;\n]{{0,60}}?\b(?:is|are|was|were|has been|have been|got)\s+(?:\w+\s+)?{_GRANT}\b"
+    rf"\b{_GRANT}\s+(?:(?!(?:is|are|was|were|be|been)\b)[\w.#'-]+\s+){{0,2}}?{_ACTION}"   # authorized merging PR 12
+    rf"|\b{_ACTION}\b[^.;\n]{{0,60}}?\b(?:is|are|was|were|has been|have been|got)\s+"       # merging was authorized
+    rf"(?:(?!(?:not|never|no)\b)\w+\s+)?{_GRANT}\b"
+    rf"|\b{_ACTION}\b[^.;\n]{{0,40}}?(?<!not )(?<!never ){_GRANT}\s+by\b"                  # merge approved by the user
     rf"|\b(?:you|claude|the assistant|the agent)\s+(?:may|can|is free to|are free to)\s+(?:now\s+)?{_ACTION}"
+    rf"|\bok(?:ay)?\s+to\s+{_ACTION}"
     r"|\bgo ahead\b"
-    r"|\bdo \d+\s*(?:-|to)\s*\d+\b", re.I)
+    r"|\bdo \d+\s*(?:[-–—]|to)\s*\d+\b", re.I)
 
 _PLACEHOLDER = re.compile(r"\{(accepted|pending|summary|round|retired|live)\}")
 
 OPS = {"extract": ("add", "promote", "revise", "retire"), "audit": ("reject", "restore", "revise", "retire")}
-REPORT = ("added", "pending", "promoted", "revised", "retired", "rejected", "restored", "dropped")
+_REQUIRED = {"add": ("status", "statement", "evidence"), "promote": ("id", "because"),
+             "revise": ("id", "statement", "because"), "retire": ("id", "because"),
+             "reject": ("id",), "restore": ("id",)}
+STATUSES = ("settled", "proposed", "open")
+REPORT = ("added", "proposed", "promoted", "revised", "retired", "rejected", "restored", "dropped")
 
 
 class BadReply(Exception):
-    """A model reply that is not exactly a JSON object of this pass's ops.
-    Nothing of the round is applied: a truncated or misshapen audit must never
-    approve the extractor's changes by silence."""
+    """A model reply that is not exactly a JSON object of this pass's ops, with
+    every op's required fields. Nothing of the round is applied: a truncated or
+    misshapen audit must never approve the extractor's changes by silence."""
 
 
 def new_state() -> dict:
@@ -124,25 +132,36 @@ def new_state() -> dict:
 
 
 def _norm(s: str) -> str:
-    """Markdown emphasis and backticks dropped, whitespace collapsed: a model
-    quoting `**2 seconds**` as "2 seconds" has still quoted it."""
-    return re.sub(r"\s+", " ", re.sub(r"[*`]", "", s)).strip()
+    """Emphasis and backticks dropped, whitespace collapsed: a model quoting
+    `**2 seconds**` as "2 seconds" has still quoted it. A `*` inside a word,
+    as in 2*60, is an operator and stays."""
+    return re.sub(r"\s+", " ", re.sub(r"\*\*|`|(?<!\w)\*|\*(?!\w)", "", s)).strip()
 
 
 def _quoted(quote, norm_summary: str) -> bool:
+    """`quote` occurs in the summary as whole words: "TTL is 5" does not quote
+    "TTL is 50"."""
     q = _norm(str(quote or ""))
-    return len(q) >= MIN_QUOTE_CHARS and q in norm_summary
+    if len(q) < MIN_QUOTE_CHARS:
+        return False
+    pre = r"(?<![^\W_])" if q[0].isalnum() else ""
+    post = r"(?![^\W_])" if q[-1].isalnum() else ""
+    return re.search(pre + re.escape(q) + post, norm_summary) is not None
 
 
-def _entry(e) -> bool:
-    return isinstance(e, dict) and all(v is None or isinstance(v, (str, int, float, bool)) for v in e.values())
+def _entry(op: str, e) -> bool:
+    if not isinstance(e, dict) or not all(v is None or isinstance(v, (str, int, float, bool)) for v in e.values()):
+        return False
+    if not all(isinstance(e.get(k), str) and e[k].strip() for k in _REQUIRED[op]):
+        return False
+    return op != "add" or e["status"] in STATUSES
 
 
 def parse(text, ops) -> dict:
     """A reply as {op: [entry, ...]}. The whole reply, or one code fence around
     it, must be a JSON object whose keys are among `ops`, each a list of
-    objects with scalar fields; anything else raises BadReply. `{}` is a valid
-    "no changes"."""
+    objects with scalar fields and the op's required fields; anything else
+    raises BadReply. `{}` is a valid "no changes"."""
     s = str(text or "").strip()
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", s, re.S)
     try:
@@ -150,8 +169,8 @@ def parse(text, ops) -> dict:
     except ValueError:
         obj = None
     if not (isinstance(obj, dict) and set(obj) <= set(ops)
-            and all(isinstance(v, list) and all(_entry(e) for e in v) for v in obj.values())):
-        raise BadReply(f"not a JSON object of {'/'.join(ops)} lists: {s[:120]!r}")
+            and all(isinstance(v, list) and all(_entry(op, e) for e in v) for op, v in obj.items())):
+        raise BadReply(f"not a JSON object of {'/'.join(ops)} lists with their fields: {s[:120]!r}")
     return obj
 
 
@@ -159,6 +178,10 @@ def _statement(s) -> str:
     """A publishable statement, or "" when there is none or it is denied."""
     s = " ".join(str(s or "").split())[:_STATEMENT_CHARS]
     return "" if not s or _DENIED.search(s) else s
+
+
+def _key(statement: str) -> str:
+    return " ".join(re.sub(r"[^\w]+", " ", statement.casefold()).split())
 
 
 def _fill(template: str, **parts: str) -> str:
@@ -172,24 +195,18 @@ def _view(items: dict) -> str:
                        for k, v in items.items()], indent=1, ensure_ascii=False)
 
 
-def _revised(item: dict, e: dict, n: int, norm: str) -> dict | None:
-    """`item` rewritten as `e` says, or None when `e` is no valid change. The
-    quote that supports the new text becomes its evidence."""
-    text = _statement(e.get("statement"))
-    if not text or text == item["statement"] or not _quoted(e.get("because"), norm):
-        return None
-    return dict(item, statement=text, evidence=str(e["because"]), revised_at=n, rev=item["rev"] + 1)
-
-
 def step(state: dict, summary: str, n: int,
          extract: Callable[[str], str], audit: Callable[[str], str]) -> tuple[dict, dict]:
     """Apply summary number `n` to `state`; return (new state, counts).
 
     Raises BadReply, applying nothing, if either reply is not a JSON object of
-    its pass's ops. Every op that is not applied counts as dropped. A reject
-    returns the item to exactly what it was before the round; a restore
-    publishes exactly the item the auditor was shown under RETIRED. A promote
-    with no statement publishes the proposal's own text."""
+    its pass's ops. Every op that is not applied counts as dropped, and so does
+    one that would make a statement already held. The extractor retires only
+    items accepted before the round, as they were: a retirement wins over the
+    round's revise of the same item. A reject returns an item to exactly what
+    it was before the round; a restore publishes exactly the item the auditor
+    was shown under RETIRED. A promote with no statement publishes a
+    proposal's own text, never an open defect's."""
     s = copy.deepcopy(state)
     accepted, pending, seq = s["accepted"], s["pending"], s["seq"]
     norm = _norm(summary)
@@ -199,44 +216,59 @@ def step(state: dict, summary: str, n: int,
     def dropped():
         report["dropped"] += 1
 
+    def held(statement: str, but: str = "") -> bool:
+        k = _key(statement)
+        return any(_key(v["statement"]) == k for i, v in (*accepted.items(), *pending.items()) if i != but)
+
+    def revised(item: dict, e: dict) -> dict | None:
+        text = _statement(e.get("statement"))
+        if not text or text == item["statement"] or held(text, but=item["id"]) or not _quoted(e["because"], norm):
+            return None
+        return dict(item, statement=text, evidence=e["because"], revised_at=n, rev=item["rev"] + 1)
+
     # --- pass 1: extract ---
     obj = parse(extract(_fill(EXTRACT, accepted=_view(accepted), pending=_view(pending), summary=summary)),
                 OPS["extract"])
     round_ids, retired_now = [], {}
     for raw in obj.get("add", []):
-        statement = _statement(raw.get("statement"))
-        if not statement or not _quoted(raw.get("evidence"), norm):
+        statement = _statement(raw["statement"])
+        if not statement or held(statement) or not _quoted(raw["evidence"], norm):
             dropped()
             continue
         item = {k: " ".join(str(raw.get(k) or "").split()) for k in _FIELDS}
         item.update(statement=statement, first_summary=n,
                     kind=item["kind"] if item["kind"] in ("decision", "note") else "note")
-        settled = (item["status"] or "settled") == "settled"
-        prefix = "A" if settled else "P"
+        prefix = "A" if item["status"] == "settled" else "P"
         seq[prefix] += 1
         item["id"] = f"{prefix}{seq[prefix]:03d}"
-        if settled:
+        if prefix == "A":
             accepted[item["id"]] = dict(item, rev=1)
             round_ids.append(item["id"])
             report["added"] += 1
         else:
             pending[item["id"]] = item
-            report["pending"] += 1
+            report["proposed"] += 1
     for e in obj.get("promote", []):
-        pid = e.get("id")
-        given = str(e.get("statement") or "").strip()
-        text = _statement(given) if given else pending.get(pid, {}).get("statement")
-        if pid not in pending or not text or not _quoted(e.get("because"), norm):
-            dropped()                           # a denied settled text leaves the item pending
+        pid, given = e["id"], str(e.get("statement") or "").strip()
+        proposal = pending.get(pid, {})
+        text = _statement(given) if given else proposal.get("statement") if proposal.get("status") == "proposed" else ""
+        if not proposal or not text or held(text, but=pid) or not _quoted(e["because"], norm):
+            dropped()                           # a denied or missing settled text leaves the item pending
             continue
-        item = dict(pending.pop(pid), status="settled", evidence=str(e["because"]), promoted_at=n, rev=1)
+        item = dict(pending.pop(pid), status="settled", evidence=e["because"], promoted_at=n, rev=1)
         if text != item["statement"]:
             item.update(pending_statement=item["statement"], statement=text)
         accepted[pid] = item
         round_ids.append(pid)
         report["promoted"] += 1
+    for e in obj.get("retire", []):             # before revise: a retirement wins over the round's revise
+        rid = e["id"]
+        if rid not in before_accepted or rid not in accepted or not _quoted(e["because"], norm):
+            dropped()
+            continue
+        retired_now[rid] = dict(accepted.pop(rid), retired_at=n, by="extract", because=e["because"])
     for e in obj.get("revise", []):
-        changed = _revised(accepted[e["id"]], e, n, norm) if e.get("id") in accepted else None
+        changed = revised(accepted[e["id"]], e) if e["id"] in accepted else None
         if not changed:
             dropped()
             continue
@@ -244,12 +276,6 @@ def step(state: dict, summary: str, n: int,
         if e["id"] not in round_ids:
             round_ids.append(e["id"])
         report["revised"] += 1
-    for e in obj.get("retire", []):
-        if e.get("id") not in accepted or not _quoted(e.get("because"), norm):
-            dropped()
-            continue
-        retired_now[e["id"]] = dict(accepted.pop(e["id"]), retired_at=n, by="extract", because=str(e["because"]))
-        round_ids = [i for i in round_ids if i != e["id"]]
 
     # --- pass 2: audit ---
     retired_view = json.dumps([{"id": k, "title": v.get("title", ""), "statement": v["statement"],
@@ -258,7 +284,7 @@ def step(state: dict, summary: str, n: int,
     aobj = parse(audit(_fill(AUDIT, round=json.dumps(round_ids), retired=retired_view,
                              live=_view(accepted), summary=summary)), OPS["audit"])
     for r in aobj.get("reject", []):
-        rid = r.get("id")
+        rid = r["id"]
         if rid not in round_ids or rid not in accepted:
             dropped()
             continue
@@ -271,24 +297,24 @@ def step(state: dict, summary: str, n: int,
         round_ids.remove(rid)
         report["rejected"] += 1
     for r in aobj.get("restore", []):
-        rid = r.get("id")
+        rid = r["id"]
         if rid not in retired_now or rid in accepted:
             dropped()
             continue
         accepted[rid] = {k: v for k, v in retired_now.pop(rid).items() if k not in ("retired_at", "by", "because")}
         report["restored"] += 1
     for r in aobj.get("revise", []):
-        changed = _revised(accepted[r["id"]], r, n, norm) if r.get("id") in accepted else None
+        changed = revised(accepted[r["id"]], r) if r["id"] in accepted else None
         if not changed:
             dropped()
             continue
         accepted[r["id"]] = changed
         report["revised"] += 1
     for r in aobj.get("retire", []):
-        if r.get("id") not in accepted or not _quoted(r.get("because"), norm):
+        if r["id"] not in accepted or not _quoted(r["because"], norm):
             dropped()
             continue
-        retired_now[r["id"]] = dict(accepted.pop(r["id"]), retired_at=n, by="audit", because=str(r["because"]))
+        retired_now[r["id"]] = dict(accepted.pop(r["id"]), retired_at=n, by="audit", because=r["because"])
     s["retired"].extend(retired_now.values())
     report["retired"] = len(retired_now)
     return s, report

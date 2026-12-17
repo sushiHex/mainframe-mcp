@@ -55,6 +55,17 @@ def test_a_shrunk_transcript_is_reported_never_read_as_empty(tmp_path):
         source.read_summaries(p, cursor)
 
 
+def test_a_replaced_start_is_reported_even_beyond_the_tail_window(tmp_path):
+    """u1 swapped for an equal-length u2, a long common record after it, more
+    appended: the 4 KiB before the offset match, the start does not."""
+    common = rec(type="assistant", uuid="c", message={"content": "x" * 6000})
+    p = write(tmp_path / "s.jsonl", [summary("u1", "first"), common])
+    _, cursor = source.read_summaries(p)
+    write(p, [summary("u2", "first"), common, summary("u3", "third")])
+    with pytest.raises(source.TranscriptChanged):
+        source.read_summaries(p, cursor)
+
+
 def test_a_replaced_transcript_is_reported_even_when_it_is_longer(tmp_path):
     """Same generic first record, more bytes: only the consumed bytes tell."""
     head = rec(type="permission-mode", mode="default")
@@ -119,6 +130,16 @@ def test_each_transcript_goes_to_the_project_its_own_cwd_names(tmp_path):
     both = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b", "a_b": "C:/repos/a_b"})
     assert {k: [p.name for p in v] for k, v in both.items()} == \
         {"a-b": ["late.jsonl", "mine.jsonl"], "a_b": ["theirs.jsonl"]}
+
+
+def test_only_a_top_level_cwd_names_the_session(tmp_path):
+    """A tool result can carry another path's cwd; the record's own field counts."""
+    d = tmp_path / "projects" / "C--repos-a-b"
+    d.mkdir(parents=True)
+    (d / "nested.jsonl").write_bytes(b'{"toolUseResult":{"cwd":"C:/repos/a-b"},"cwd":"C:/repos/a_b"}\n')
+    (d / "spaced.jsonl").write_bytes(b'{"type": "user", "cwd": "C:/repos/a-b"}\n')
+    dirs = source.transcripts(tmp_path / "projects", {"a-b": "C:/repos/a-b", "a_b": "C:/repos/a_b"})
+    assert {k: [p.name for p in v] for k, v in dirs.items()} == {"a-b": ["spaced.jsonl"], "a_b": ["nested.jsonl"]}
 
 
 def test_an_unreadable_transcript_is_skipped_not_fatal(tmp_path, monkeypatch):
