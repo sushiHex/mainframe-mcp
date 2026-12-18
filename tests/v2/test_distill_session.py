@@ -637,3 +637,45 @@ def test_every_committed_summary_must_exist_not_only_the_latest(tmp_path):
     (s.dir / "summaries" / "summary-001.md").unlink()
     assert session.load(root, SID, "alpha", t).blocked == "summary missing"
     assert session.recover(root, SID, "alpha", t).blocked == "summary missing"
+
+
+def test_export_until_keeps_the_steps_committed_by_then_and_rebuilds_their_state(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+    from mainframe.adapters import cli
+    clock = {"t": "2026-12-17T10:00:00.000+00:00"}
+    monkeypatch.setattr(session, "_now", lambda: clock["t"])
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b), session.apply_next(s, Model(), b)
+    at_two = (s.run / "state.json").read_bytes()
+    clock["t"] = "2026-12-18T10:00:00.000+00:00"
+    session.apply_next(s, Model(), b)
+    cut = session.export(root, SID, tmp_path / "x", until=datetime(2026, 12, 17, 23, 59, 59, tzinfo=timezone.utc))
+    gate_check(cut)
+    assert (cut / "run-1" / "state.json").read_bytes() == at_two
+    assert sorted(p.name for p in (cut / "summaries").iterdir()) == ["summary-001.md", "summary-002.md"]
+    assert {c["summary"] for c in lines(cut / "run-1" / "calls.jsonl")} == {1, 2}
+    meta = json.loads((cut / "session.json").read_text("utf-8"))
+    assert meta["steps"] == 2 and meta["export_until"].startswith("2026-12-17T23:59:59")
+    whole = session.export(root, SID, tmp_path / "y", until=datetime(2026, 12, 19, tzinfo=timezone.utc))
+    assert (whole / "run-1" / "state.json").read_bytes() == (s.run / "state.json").read_bytes()
+    gate_check(session.export(root, SID, tmp_path / "z", until=datetime(2026, 12, 1, tzinfo=timezone.utc)))
+    config = {"paths": {"mainframe_dir": str(tmp_path)}}
+    (tmp_path / "distill").mkdir()
+    root.rename(tmp_path / "distill" / "sessions")
+    assert cli.main(["distill", "export", SID, "--out", str(tmp_path / "c"), "--until",
+                     "2026-12-17T23:59:59Z"], config=config) == 0
+    assert (tmp_path / "c" / SID / "run-1" / "state.json").read_bytes() == at_two
+    assert cli.main(["distill", "export", SID, "--out", str(tmp_path / "d"), "--until",
+                     "2026-12-17T23:59:59"], config=config) == 1                  # no zone: refused
+    assert "UTC" in capsys.readouterr().err
+
+
+def test_export_until_refuses_replies_that_do_not_rebuild_the_committed_state(tmp_path):
+    from datetime import datetime, timezone
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b)
+    state = json.loads((s.run / "state-01.json").read_text("utf-8"))
+    state["accepted"]["A001"]["statement"] = "not what the replies say"
+    (s.run / "state-01.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+    with pytest.raises(ValueError):
+        session.export(root, SID, tmp_path / "x", until=datetime(2030, 1, 1, tzinfo=timezone.utc))

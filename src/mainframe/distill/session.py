@@ -443,12 +443,67 @@ def _snapshot(s: Session) -> dict:
     return files
 
 
-def export(root, session_id: str, out) -> Path:
+def _rebuilt(files: dict, steps: int) -> list[dict]:
+    """The state after each step 0..steps, rebuilt as the gate's rebuild.py
+    does: each summary's recorded extract and audit replies through
+    loop.step."""
+    replies = {}
+    for raw in files[f"{RUN}/calls.jsonl"].splitlines():
+        c = json.loads(raw)
+        if c.get("ok") is True:
+            replies[(c["summary"], c["pass"])] = c["reply"]
+    states = [loop.new_state()]
+    for n in range(1, steps + 1):
+        text = files[f"summaries/{summary_name(n)}"].decode("utf-8").split("\n", 1)[1]
+        state = json.loads(json.dumps(states[-1]))          # a copy: each step's state is kept
+        state, _ = loop.step(state, text, n, lambda _p, r=replies[(n, "extract")]: r,
+                             lambda _p, r=replies[(n, "audit")]: r)
+        states.append(state)
+    return states
+
+
+def _cut(files: dict, meta: dict, state: dict, until: datetime) -> dict:
+    """`files` as the record stood at `until`: the steps whose commit time is
+    at or before it, their summaries and log lines, and the state after the
+    last of them, rebuilt from the recorded replies. The rebuild must
+    reproduce the committed state at the end, or nothing is exported."""
+    if until.tzinfo is None:
+        raise ValueError("--until must be a UTC time, with its zone")
+    step_lines = files[f"{RUN}/steps.jsonl"].splitlines(keepends=True)
+    k = 0
+    for raw in step_lines:
+        at = json.loads(raw).get("committed_at")
+        if not isinstance(at, str):
+            raise ValueError("a step has no commit time")
+        if datetime.fromisoformat(at) > until:
+            break
+        k += 1
+    states = _rebuilt(files, meta["steps"])
+    if json.dumps(states[-1], sort_keys=True) != json.dumps(state, sort_keys=True):
+        raise ValueError("the recorded replies do not rebuild the committed state")
+    calls = b"".join(raw for raw in files[f"{RUN}/calls.jsonl"].splitlines(keepends=True)
+                     if json.loads(raw)["summary"] <= k)
+    steps = b"".join(step_lines[:k])
+    cut = {rel: body for rel, body in files.items() if not rel.startswith("summaries/")}
+    for n in range(1, k + 1):
+        cut[f"summaries/{summary_name(n)}"] = files[f"summaries/{summary_name(n)}"]
+    cut[f"{RUN}/calls.jsonl"], cut[f"{RUN}/steps.jsonl"] = calls, steps
+    cut[f"{RUN}/state.json"] = json.dumps(states[k], indent=1, ensure_ascii=False).encode("utf-8")
+    # The cut's own session.json: what a reader needs to know it is a cut.
+    # The cursor of step k is not kept by the record, so none is claimed.
+    cut["session.json"] = json.dumps(dict(meta, steps=k, state=f"state-{k:02d}.json" if k else None,
+                                          logs={"calls": len(calls), "steps": len(steps)}, cursor=None,
+                                          export_until=until.isoformat()), indent=1).encode("utf-8")
+    return cut
+
+
+def export(root, session_id: str, out, until: datetime | None = None) -> Path:
     """`<out>/<session id>/`: the session's committed record and nothing
     else, in replay's layout, for the gate's tools; `out` must be new and
     outside any Git checkout. Read-only, so it is safe beside a running
     worker: a commit only appends past the lengths read, and one that prunes
-    the state being read is retried. A blocked record is refused."""
+    the state being read is retried. A blocked record is refused. With
+    `until` (aware), only the steps committed at or before it."""
     for _ in range(3):
         s = load(root, session_id)
         if s.blocked:
@@ -461,6 +516,8 @@ def export(root, session_id: str, out) -> Path:
             why = "changed while it was read"
     else:
         raise ValueError(f"session {session_id} cannot be exported: {why}")
+    if until is not None:
+        files = _cut(files, s.meta, s.state, until)
     d = new_output(out) / session_id
     for rel, body in files.items():
         (d / rel).parent.mkdir(parents=True, exist_ok=True)
