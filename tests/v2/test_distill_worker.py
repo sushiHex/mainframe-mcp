@@ -828,3 +828,22 @@ def test_a_ledger_that_breaks_hydration_is_blocked_and_the_others_run(tmp_path, 
     assert env.d.run_round() is True
     assert meta(env, SIDS[1])["steps"] == 2 and meta(env, SIDS[0])["steps"] == 1
     assert env.d.status()["sessions"]["blocked"] == 1
+
+
+def test_on_a_case_sensitive_filesystem_Repo_and_repo_never_cross(tmp_path, cfg, monkeypatch, reads):
+    """Names compare by the filesystem's own rule: case-blind on Windows,
+    exact elsewhere, where `Repo` and `repo` are two projects."""
+    monkeypatch.setattr(source, "fold", lambda p: source._path(p), raising=False)    # a case-sensitive rule
+    env = make(tmp_path, cfg, projects=("Repo",), allow=("Repo",))
+    env.d.run_round()
+    write(env, "repo", SIDS[0], texts("other project"))
+    for _ in range(3):
+        env.d.run_round()
+    assert taken(env) == [] and env.model.attempts == [] and reads == []
+    assert env.d._sizes(env.repos / "Repo") == {}
+    assert not dmod.session._same_dir(str(env.repos / "Repo"), str(env.repos / "repo"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows compares names case-blind")
+def test_on_windows_names_compare_case_blind(tmp_path):
+    assert source.fold("C:/Work/Repo") == source.fold("c:\\work\\repo")

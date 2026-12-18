@@ -56,7 +56,7 @@ MODELS = ("haiku", "sonnet")        # extract, audit: part of every session's pi
 
 
 def _key(path) -> str:
-    return str(path).replace("\\", "/").casefold()
+    return source.fold(path)
 
 
 class Distiller:
@@ -367,13 +367,13 @@ class Distiller:
     def _sizes(self, project_path) -> dict | None:
         """Every transcript in the project's directory with its size, by stat
         alone; None when the scan fails (retried on the next round)."""
-        want = source.encode(project_path).casefold()
+        want = source.fold(source.encode(project_path))
         try:
             if not self.projects_dir.is_dir():
                 return None
             out = {}
             for d in self.projects_dir.iterdir():
-                if d.name.casefold() == want and d.is_dir():
+                if source.fold(d.name) == want and d.is_dir():
                     # os.scandir, not Path.glob: glob swallows a directory it
                     # cannot list, and an empty baseline makes every old
                     # transcript look new. A project with no directory yet

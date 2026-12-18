@@ -215,7 +215,7 @@ class NotOwned(Exception):
 
 
 def _same_dir(a: str, b: str) -> bool:
-    return source._path(a).casefold() == source._path(b).casefold()
+    return source.fold(a) == source.fold(b)
 
 
 def _identity(f) -> dict:

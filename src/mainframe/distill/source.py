@@ -14,6 +14,7 @@ directory: each transcript belongs to the project its own recorded cwd names.
 import contextlib
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,13 @@ class Cursor:
 
 def _path(p) -> str:
     return str(p).replace("\\", "/").rstrip("/")
+
+
+def fold(path) -> str:
+    """A path or name as this filesystem compares them: case-blind on
+    Windows, exact elsewhere. Never casefolded regardless: on a
+    case-sensitive filesystem `Repo` and `repo` are two projects."""
+    return _path(os.path.normcase(str(path)))
 
 
 def encode(path) -> str:
@@ -100,21 +108,21 @@ def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
     skipped, to be found on the next pass."""
     by_dir: dict[str, dict[str, str]] = {}
     for name, path in project_paths.items():
-        by_dir.setdefault(encode(path).casefold(), {})[_path(path).casefold()] = name
+        by_dir.setdefault(fold(encode(path)), {})[fold(path)] = name
     out: dict[str, list[Path]] = {name: [] for name in project_paths}
     root = Path(projects_dir)
     if not root.is_dir():
         return out
     real_root = root.resolve()
     for d in sorted(root.iterdir()):
-        owners = by_dir.get(d.name.casefold())
+        owners = by_dir.get(fold(d.name))
         if not owners or not d.is_dir() or d.resolve() != real_root / d.name:
             continue
         for p in sorted(d.glob("*.jsonl")):
             if not p.is_file() or p.resolve() != real_root / d.name / p.name:
                 continue
             try:
-                name = owners.get(_path(cwd_of(p)).casefold())
+                name = owners.get(fold(cwd_of(p)))
             except Exception:                   # one transcript that cannot be read is skipped, never the pass
                 continue
             if name:
