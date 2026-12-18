@@ -9,12 +9,13 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from mainframe.distill import source
+from mainframe.distill import runner, source
 from mainframe.memory.lanes import Lanes
 from mainframe.service import distiller as dmod
 from mainframe.service.distiller import Distiller
@@ -580,6 +581,74 @@ def test_the_budget_is_created_once_and_its_loss_stops_all_calls(tmp_path, cfg):
         env.d.run_round()
     assert len(env.model.attempts) == 2 and not budget_file.exists()
     assert env.d.status()["budget"]["fault"] == "missing" and env.d.status()["last_error"] == "budget"
+
+
+# --- experiment records ----------------------------------------------------
+
+def utc(text) -> datetime:
+    t = datetime.fromisoformat(text)
+    assert t.utcoffset() == timedelta(0), text
+    return t
+
+
+def test_sessions_record_take_up_time_and_admission_order_across_restarts(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    write(env, "alpha", SIDS[1], texts("BBB", 1))
+    env.d.run_round()
+    env.d = distiller(env)
+    write(env, "alpha", SIDS[2], texts("CCC", 1))
+    env.d.run_round()
+    assert sorted(meta(env, s)["admission"] for s in SIDS[:2]) == [1, 2] and meta(env, SIDS[2])["admission"] == 3
+    assert utc(meta(env, SIDS[0])["taken_up_at"]) <= utc(meta(env, SIDS[2])["taken_up_at"])
+    steps = [json.loads(x) for x in (meta_dir(env, SIDS[0]) / "run-1" / "steps.jsonl").read_text("utf-8")
+             .splitlines()]
+    assert utc(steps[0]["committed_at"]) >= utc(meta(env, SIDS[0])["taken_up_at"])
+
+
+def test_every_attempt_is_logged_when_reserved_committed_or_not(tmp_path, cfg):
+    model = Model(fail=lambda m, p: "exit" if m == "sonnet" else None)       # every audit fails
+    env = make(tmp_path, cfg, model=model)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    env.d.run_round()
+    assert meta(env, SIDS[0])["steps"] == 0                                    # nothing committed
+    log = [json.loads(x) for x in (Path(cfg["paths"]["mainframe_dir"]) / "distill" / "attempts.jsonl")
+           .read_text("utf-8").splitlines()]
+    reserved = [x for x in log if "reserved_at" in x]
+    assert [(x["pass"], x["model"], x["attempt"]) for x in reserved] == \
+        [("extract", "haiku", 1), ("audit", "sonnet", 1), ("audit", "sonnet", 2)]
+    assert {x["session"] for x in log} == {SIDS[0]} and {x["summary"] for x in log} == {"u1"}
+    assert [x["outcome"] for x in log if "outcome" in x] == ["ok", "exit", "exit"]
+    assert len(reserved) == len(model.attempts) == json.loads(
+        (Path(cfg["paths"]["mainframe_dir"]) / "distill" / "budget.json").read_text("utf-8"))["calls"]
+
+
+def test_no_call_is_made_that_the_attempt_log_cannot_record(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    real = dmod.session._append
+
+    def refuse(path, records):
+        if Path(path).name == "attempts.jsonl":
+            raise OSError(28, "no space")
+        return real(path, records)
+    monkeypatch.setattr(dmod.session, "_append", refuse)
+    env.d.run_round()
+    assert env.model.attempts == [] and env.d.status()["last_error"] == "io"
+
+
+def test_a_change_to_the_runner_or_the_scrubber_freezes_a_session(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    monkeypatch.setattr(runner, "SYSTEM", runner.SYSTEM + " Be brief.")
+    env.d = distiller(env)
+    env.d.run_round()
+    assert meta(env, SIDS[0])["status"] == "frozen" and meta(env, SIDS[0])["steps"] == 1
 
 
 # --- events and status ----------------------------------------------------

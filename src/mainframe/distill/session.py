@@ -25,10 +25,12 @@ import re
 import shutil
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
+from mainframe.core import secrets as secrets_mod
 from mainframe.core.secrets import scrub_secrets
-from mainframe.distill import loop, source
+from mainframe.distill import loop, runner, source
 from mainframe.memory.atomic import write_atomic
 
 SCHEMA = 1
@@ -55,13 +57,17 @@ class Exhausted(Exception):
 
 # --- the per-call policy, shared with replay -------------------------------
 
-def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None) -> str:
+def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None, attempts=None) -> str:
     """The reply text of a good call. Each attempt is reserved first, when a
     budget is given, and recorded; a failed call and a reply the loop cannot
-    parse both count."""
-    for _ in range(ATTEMPTS):
+    parse both count. `attempts(line)`, when given, logs each reservation
+    before its call is launched (a failure there stops the call: it raises),
+    then the attempt's outcome."""
+    for attempt in range(1, ATTEMPTS + 1):
         if reserve is not None and not reserve():
             raise Exhausted(f"summary {n} {which}")
+        if attempts is not None:
+            attempts({"pass": which, "model": model, "attempt": attempt, "reserved_at": _now()})
         r = call(model, prompt)
         error, category = (r["error"] or "failed"), "call"
         if r["ok"]:
@@ -70,6 +76,12 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None)
                 error = ""
             except loop.BadReply as e:
                 error, category = str(e), "bad_reply"
+        if attempts is not None:
+            try:
+                attempts({"pass": which, "model": model, "attempt": attempt,
+                          "outcome": "ok" if not error else ("bad_reply" if category == "bad_reply" else r["error"])})
+            except OSError:
+                pass                        # the reservation line already accounts for the call
         record({"summary": n, "pass": which, "model": model, "ok": not error, "cost_usd": r["cost_usd"],
                 "error": error, "reply": r["text"] if r["ok"] else None})
         if not error:
@@ -83,9 +95,9 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None)
 
 
 def run_step(state: dict, text: str, n: int, call, record, extract_model: str, audit_model: str,
-             reserve=None) -> tuple[dict, dict]:
-    return loop.step(state, text, n, lambda p: ask(call, extract_model, "extract", n, p, record, reserve),
-                     lambda p: ask(call, audit_model, "audit", n, p, record, reserve))
+             reserve=None, attempts=None) -> tuple[dict, dict]:
+    return loop.step(state, text, n, lambda p: ask(call, extract_model, "extract", n, p, record, reserve, attempts),
+                     lambda p: ask(call, audit_model, "audit", n, p, record, reserve, attempts))
 
 
 def step_line(n: int, state: dict, report: dict) -> dict:
@@ -138,10 +150,28 @@ def _truncate(path: Path, size: int):
             raise
 
 
-def running_pin() -> tuple[str, str]:
-    """The prompts and the rules that apply replies: a session is continued
-    only by the code that started it. Line endings aside, as a checkout's."""
-    return loop.PROMPT_VERSION, hashlib.sha256(Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+def _source_sha256(module) -> str:
+    """A module's source, line endings aside, as a checkout's."""
+    return hashlib.sha256(Path(module.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def loop_sha256() -> str:
+    """The rules that apply replies: replay's label for a run."""
+    return _source_sha256(loop)
+
+
+def running_pin(extract_model: str = "haiku", audit_model: str = "sonnet") -> tuple[str, str]:
+    """(prompt version, pin_sha256): everything that shapes what a step does
+    with a summary. The loop's source, the child's system prompt and
+    isolation arguments, the model names and the scrubber's source: a session
+    is continued only by the code that started it."""
+    parts = {"loop": _source_sha256(loop), "scrubber": _source_sha256(secrets_mod), "system": runner.SYSTEM,
+             "extract": runner.isolated_args(extract_model), "audit": runner.isolated_args(audit_model)}
+    return loop.PROMPT_VERSION, hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 # --- the record ------------------------------------------------------------
@@ -215,10 +245,12 @@ def scan(root) -> tuple[list[str], list[str]]:
 
 
 def create(root, session_id: str, project: str, transcript, pin: tuple[str, str] | None = None, *,
-           cwd) -> Session:
+           cwd, admission: int = 0) -> Session:
     """A new, empty record; refuses an id that exists, whatever its state,
     and a transcript whose own cwd is not `cwd`, the project's path: checked
-    on the handle its identity is taken from (NotOwned)."""
+    on the handle its identity is taken from (NotOwned). `admission` is the
+    worker's take-up sequence number; with `taken_up_at` (UTC) it is what the
+    experiment selects sessions by."""
     if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
         raise ValueError(f"not a session id: {session_id!r}")
     root = Path(root)
@@ -229,10 +261,10 @@ def create(root, session_id: str, project: str, transcript, pin: tuple[str, str]
         if not _same_dir(source.cwd_of(f), cwd):
             raise NotOwned(session_id)
         ident = _identity(f)
-    prompt_version, loop_sha256 = pin or running_pin()
+    prompt_version, pin_sha256 = pin or running_pin()
     meta = {"schema": SCHEMA, "session": session_id, "project": project, "transcript": source._path(transcript),
-            "cwd": source._path(cwd),
-            "identity": ident, "prompt_version": prompt_version, "loop_sha256": loop_sha256,
+            "cwd": source._path(cwd), "taken_up_at": _now(), "admission": admission,
+            "identity": ident, "prompt_version": prompt_version, "pin_sha256": pin_sha256,
             "cursor": _cursor(source.Cursor()), "steps": 0, "state": None, "logs": {"calls": 0, "steps": 0},
             "step_date": None, "steps_on_date": 0, "status": "active", "reason": ""}
     # Built aside and renamed into place: a creation that dies half-way never
@@ -244,6 +276,10 @@ def create(root, session_id: str, project: str, transcript, pin: tuple[str, str]
     write_atomic(tmp / "session.json", json.dumps(meta, indent=1))
     os.rename(tmp, final)
     return Session(final, meta, loop.new_state())
+
+
+def is_session_id(name) -> bool:
+    return isinstance(name, str) and _ID.fullmatch(name) is not None
 
 
 def _n(v) -> bool:
@@ -258,9 +294,10 @@ def _invalid(meta, session_id: str, project, transcript) -> str:
     if meta.get("session") != session_id:
         return "names another session"
     cur, ident, logs, steps = meta.get("cursor"), meta.get("identity"), meta.get("logs"), meta.get("steps")
-    texts = ("project", "transcript", "cwd", "prompt_version", "loop_sha256", "reason")
+    texts = ("project", "transcript", "cwd", "taken_up_at", "prompt_version", "pin_sha256", "reason")
     if not (all(isinstance(meta.get(k), str) for k in texts)
             and meta.get("status") in STATUSES and _n(steps) and _n(meta.get("steps_on_date"))
+            and _n(meta.get("admission"))
             and (meta.get("step_date") is None or isinstance(meta["step_date"], str))
             and isinstance(ident, dict) and _n(ident.get("size_at_takeup")) and isinstance(ident.get("head"), str)
             and isinstance(logs, dict) and _n(logs.get("calls")) and _n(logs.get("steps"))
@@ -330,7 +367,8 @@ def _bad_logs(run: Path, meta: dict) -> str:
         return "step lines do not match the steps"
     if not all(type(c.get("summary")) is int and 1 <= c["summary"] <= steps for c in calls):
         return "call lines do not match the steps"
-    good = Counter((c["summary"], c.get("pass")) for c in calls if c.get("ok") is True and isinstance(c.get("reply"), str))
+    good = Counter((c["summary"], c.get("pass")) for c in calls
+                   if c.get("ok") is True and isinstance(c.get("reply"), str))
     if good != Counter((n, p) for n in range(1, steps + 1) for p in ("extract", "audit")):
         return "call lines do not match the steps"
     return ""
@@ -465,7 +503,7 @@ def _commit(s: Session, n: int, summary: source.Summary, text: str, state: dict,
     name = f"state-{n:02d}.json"
     write_atomic(s.run / name, json.dumps(state, indent=1, ensure_ascii=False))
     calls_end = _append(s.run / "calls.jsonl", calls)
-    steps_end = _append(s.run / "steps.jsonl", [step_line(n, state, report)])
+    steps_end = _append(s.run / "steps.jsonl", [dict(step_line(n, state, report), committed_at=_now())])
     on_date = s.meta["steps_on_date"] + 1 if s.meta["step_date"] == today else 1
     _save(s, dict(s.meta, steps=n, state=name, cursor=_cursor(checkpoint),         # the commit
                   logs={"calls": calls_end, "steps": steps_end}, step_date=today, steps_on_date=on_date))
@@ -490,16 +528,18 @@ def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
 
 
 def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_model: str = "sonnet",
-               pin: tuple[str, str] | None = None) -> Outcome:
+               pin: tuple[str, str] | None = None, attempts: Path | None = None) -> Outcome:
     """Apply the next summary of the session's transcript, if any, and commit
     it. `call(model, prompt)` is `claude_call`'s shape; every attempt is
-    reserved on `budget` first."""
+    reserved on `budget` first, then logged to `attempts` (a JSONL file shared
+    by every session) before it is launched, so calls whose step never
+    commits are accounted for too."""
     if s.blocked:
         return Outcome("blocked", s.blocked)
     if s.meta["status"] != "active":
         return Outcome(s.meta["status"], s.meta["reason"])
-    if (s.meta["prompt_version"], s.meta["loop_sha256"]) != (pin or running_pin()):
-        return _mark(s, "frozen", "prompts or loop changed since take-up")
+    if (s.meta["prompt_version"], s.meta["pin_sha256"]) != (pin or running_pin(extract_model, audit_model)):
+        return _mark(s, "frozen", "prompts, loop, runner, models or scrubber changed since take-up")
     _tidy(s)
     try:
         # One handle: its first bytes and its own cwd are verified, then the
@@ -526,8 +566,15 @@ def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_mod
         return Outcome("failed", "budget") if budget.fault else Outcome("exhausted")
     summary, checkpoint = pairs[0]
     n, text, calls = s.meta["steps"] + 1, scrub_secrets(summary.text), []
+    log = None
+    if attempts is not None:
+        def log(line):
+            _append(attempts, [{"session": s.meta["session"], "summary": summary.uuid, "n": n, **line}])
     try:
-        state, report = run_step(s.state, text, n, call, calls.append, extract_model, audit_model, budget.reserve)
+        state, report = run_step(s.state, text, n, call, calls.append, extract_model, audit_model, budget.reserve,
+                                 log)
+    except OSError:                         # the attempt log refused the reservation line: no call made
+        return Outcome("failed", "io", n)
     except Exhausted:
         return Outcome("failed", "budget", n) if budget.fault else Outcome("exhausted", summary=n)
     except Cancelled:

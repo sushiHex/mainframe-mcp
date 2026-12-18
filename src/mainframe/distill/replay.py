@@ -53,7 +53,7 @@ def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str =
     # applied to the replies, so two replays compare only when both match. It
     # is read before the first call: a checkout switched mid-run must not
     # relabel the run.
-    _, loop_sha256 = session.running_pin()
+    loop_sha256 = session.loop_sha256()
     out = session.new_output(out)
     result = {}
     for t in map(Path, transcripts):

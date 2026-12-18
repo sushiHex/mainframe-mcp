@@ -15,6 +15,16 @@ of the day's budget. A failing session cools down on its own streak and
 deadline; another's success never resets it. Spent budget suspends the work
 until the next day, and is not a failure.
 
+The distill directory, `<mainframe_dir>/distill/` (never inside a Git
+checkout: the worker refuses to start there):
+
+    sessions/<id>/      one record per session (distill/session.py)
+    baseline.json       each enabled project's transcripts at enablement
+    budget.json         the day's reserved calls; created with the directory
+    attempts.jsonl      every reserved call, logged before it is launched, and its outcome
+    admissions.json     the last take-up sequence number given to a session
+    rotation.json       the session the last round started with
+
 Ownership: one worker thread, started by `Daemon._start` and stopped first by
 `Daemon._stop`; the daemon keeps `.daemon.lock` until the thread has exited.
 Status is an immutable snapshot the worker swaps in after each change, so a
@@ -41,6 +51,7 @@ logger = logging.getLogger(__name__)
 BASELINE_SCHEMA = 1
 MIN_WAKE_SECONDS = 1.0
 MAX_WAKE_SECONDS = 24 * 3600.0      # the config's bound; Event.wait past threading.TIMEOUT_MAX raises
+MODELS = ("haiku", "sonnet")        # extract, audit: part of every session's pin
 
 
 def _key(path) -> str:
@@ -58,8 +69,8 @@ class Distiller:
         self.projects_dir = Path(projects_dir) if projects_dir is not None else Path.home() / ".claude" / "projects"
         self.budget = budget_mod.Budget(self.root / "budget.json", cfg["max_calls_per_day"], clock=today)
         # The code in memory, pinned once: a wheel installed under a running
-        # daemon changes loop.py on disk, not what this process runs.
-        self.pin = pin or session.running_pin()
+        # daemon changes the sources on disk, not what this process runs.
+        self.pin = pin or session.running_pin(*MODELS)
         self._call, self._clock = call or claude_call, clock
         self.cancel = threading.Event()          # handed to every call: a stop kills the child
         self._stopping = threading.Event()
@@ -157,7 +168,8 @@ class Distiller:
             s = self._sessions[sid]
             try:
                 o = session.bind(s, name, path, projects[name]) or \
-                    session.apply_next(s, self._ask, self.budget, pin=self.pin)
+                    session.apply_next(s, self._ask, self.budget, *MODELS, pin=self.pin,
+                                       attempts=self.root / "attempts.jsonl")
             except Exception as e:            # a defect: this session's failure, never the round's
                 logger.warning("distiller session failed: %s", type(e).__name__)
                 o = session.Outcome("failed", "internal")
@@ -354,12 +366,14 @@ class Distiller:
 
     def _take_up(self, sid: str, project: str, path: Path, project_path: Path, sizes: dict):
         key = _key(path)
+        if not session.is_session_id(sid):     # not a main-thread transcript of ours
+            return
         if key in sizes and not self._grew(path, key, sizes[key]):
             return
         try:
-            s = session.create(self.sessions_root, sid, project, path, pin=self.pin, cwd=project_path)
-        except ValueError:                    # not a session id: not a main-thread transcript of ours
-            return
+            admission = self._admit()
+            s = session.create(self.sessions_root, sid, project, path, pin=self.pin, cwd=project_path,
+                               admission=admission)
         except session.NotOwned:              # replaced since discovery by another project's transcript
             return
         except FileExistsError:
@@ -369,6 +383,23 @@ class Distiller:
             return
         self._sessions[sid] = s
         self._scanned.pop(key, None)
+
+    def _admit(self) -> int:
+        """The next take-up's sequence number, persisted before the session is
+        created (a failed creation leaves a gap, never a repeat). The
+        experiment selects sessions by it; it never goes back, even if the
+        file is lost, past any number a session already holds."""
+        path = self.root / "admissions.json"
+        try:
+            last = json.loads(path.read_text(encoding="utf-8")).get("last", 0)
+        except FileNotFoundError:
+            last = 0
+        except (OSError, ValueError, AttributeError) as e:
+            raise OSError("admissions.json unreadable") from e
+        held = [s.meta.get("admission") for s in self._sessions.values()]
+        n = max([last if type(last) is int else 0, *(a for a in held if type(a) is int)]) + 1
+        write_atomic(path, json.dumps({"last": n}))
+        return n
 
     def _grew(self, path: Path, key: str, size: int) -> bool:
         """Has a complete summary been appended past the baseline? Only the

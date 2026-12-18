@@ -119,14 +119,16 @@ def test_one_summary_per_step_each_committed_with_its_checkpoint(tmp_path):
 def committed(s: session.Session) -> dict:
     """Everything a scorer reads, minus the byte lengths of the logs (a retried
     call leaves its failed attempt in calls.jsonl, which is information, not
-    state) and the transcript's path, which differs between test cases."""
+    state), the transcript's path, which differs between test cases, and the
+    wall-clock times, which differ between runs."""
     meta = json.loads((s.dir / "session.json").read_text(encoding="utf-8"))
     meta.pop("logs"), meta.pop("transcript")
+    assert meta.pop("taken_up_at")
     return {"meta": meta,
             "state": (s.run / "state.json").read_text(encoding="utf-8"),
             "named": (s.run / meta["state"]).read_text(encoding="utf-8"),
             "states": sorted(p.name for p in s.run.glob("state-*.json")),
-            "steps": (s.run / "steps.jsonl").read_text(encoding="utf-8"),
+            "steps": [{k: v for k, v in x.items() if k != "committed_at"} for x in lines(s.run / "steps.jsonl")],
             "replies": [c for c in lines(s.run / "calls.jsonl") if c["ok"]],
             "summaries": {p.name: p.read_bytes() for p in (s.dir / "summaries").iterdir()}}
 
@@ -139,7 +141,8 @@ def test_a_session_ends_exactly_as_replay_of_the_same_transcript(tmp_path):
     r = tmp_path / "out" / "t"
     mine = committed(s)
     assert mine["state"] == (r / "run-1" / "state.json").read_text(encoding="utf-8")
-    assert mine["steps"] == (r / "run-1" / "steps.jsonl").read_text(encoding="utf-8")
+    assert mine["steps"] == lines(r / "run-1" / "steps.jsonl")          # committed_at aside
+    assert all(x["committed_at"] for x in lines(s.run / "steps.jsonl"))
     assert mine["replies"] == lines(r / "run-1" / "calls.jsonl")
     assert mine["summaries"] == {p.name: p.read_bytes() for p in (r / "summaries").iterdir()}
     assert len(json.loads(mine["state"])["retired"]) == 1
@@ -373,7 +376,8 @@ def state_value(**fields):
                                     state_value(accepted=None), state_value(pending=[]),
                                     state_value(seq={"A": "1", "P": 0}), state_value(retired={}),
                                     state_value(accepted={"A001": "text"}),
-                                    edit(steps_on_date="1")])
+                                    edit(steps_on_date="1"), edit(admission="1"), edit(taken_up_at=None),
+                                    edit(cwd=None)])
 def test_a_damaged_record_is_blocked_kept_and_never_reinitialised(tmp_path, damage):
     root, t, s, b = new(tmp_path)
     session.apply_next(s, Model(), b)
@@ -571,11 +575,31 @@ def test_a_record_bound_to_another_project_path_is_blocked(tmp_path):
     assert session.load(root, SID, "alpha", t).meta["reason"] == "bound to another project path"
 
 
+def test_the_pin_covers_the_runner_the_models_and_the_scrubber(tmp_path, monkeypatch):
+    """A session is continued only by the code that started it: the loop, and
+    also the child's prompt and isolation, the models and the scrubber."""
+    from mainframe.core import secrets
+    from mainframe.distill import runner
+    base = session.running_pin()
+    assert session.running_pin() == base and session.running_pin("haiku", "opus") != base
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "isolated_args", lambda model: ["-p", "--model", model])
+        assert session.running_pin() != base
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "SYSTEM", "another system prompt")
+        assert session.running_pin() != base
+    other = tmp_path / "secrets.py"
+    other.write_text("# another scrubber\n", encoding="utf-8")
+    monkeypatch.setattr(secrets, "__file__", str(other))
+    assert session.running_pin() != base
+
+
 def test_a_new_session_records_what_it_is_bound_to(tmp_path):
     root, t, s, b = new(tmp_path)
     meta = json.loads((s.dir / "session.json").read_text(encoding="utf-8"))
     assert meta["schema"] == 1 and meta["session"] == SID and meta["project"] == "alpha"
     assert meta["identity"]["size_at_takeup"] == t.stat().st_size and meta["identity"]["head"]
-    assert (meta["prompt_version"], meta["loop_sha256"]) == session.running_pin()
+    assert (meta["prompt_version"], meta["pin_sha256"]) == session.running_pin()
+    assert meta["admission"] == 0 and meta["taken_up_at"].endswith("+00:00")
     assert (meta["status"], meta["steps"], meta["cursor"]["offset"]) == ("active", 0, 0)
     assert sorted(p.name for p in root.iterdir()) == [SID]
