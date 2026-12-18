@@ -29,10 +29,11 @@ import time
 from mainframe.distill import CHILD_ENV
 
 SYSTEM = "You are a precise information extractor. You never use tools; you answer with JSON only."
-ERRORS = ("missing", "timeout", "exit", "bad_json", "not_success", "cancelled", "os")
+ERRORS = ("missing", "timeout", "exit", "bad_json", "not_success", "cancelled", "os", "too_big", "orphan")
 _POLL = 0.05            # how soon a cancel is seen
 _KILL = 15.0            # taskkill's walk of the tree takes 1.7-3 s on Windows 11
 _REAP = 5.0             # the longest a killed tree may take to let go of the call
+_CAP = 32 * 1024 * 1024  # stdout or stderr past this kills the call: a runaway child must not fill memory
 
 
 def isolated_args(model: str) -> list[str]:
@@ -81,51 +82,97 @@ def _kill_tree(proc: subprocess.Popen):
             pass
 
 
+def _feed(stream, data: bytes):
+    try:
+        stream.write(data)
+    except (OSError, ValueError):               # the child stopped reading: it exited, or was killed
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _drain(stream, box: dict, key: str, over: threading.Event):
+    """Collects the stream to its end, up to _CAP bytes; past it, `over` is
+    set and reading stops: the caller kills the child."""
+    buf = bytearray()
+    try:
+        while chunk := stream.read1(1 << 16):
+            buf += chunk
+            if len(buf) > _CAP:
+                over.set()
+                return
+    except (OSError, ValueError):
+        box["broken"] = True
+        return
+    box[key] = bytes(buf)
+
+
+def _gone(proc: subprocess.Popen) -> bool:
+    try:
+        proc.wait(_REAP)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def _exchange(argv: list[str], data: bytes, timeout: float, cwd: str, env: dict,
               cancel: threading.Event | None) -> tuple[str, int, bytes]:
     """(category, returncode, stdout); category is "" when the child ran to
-    its end. The pipes are served by `communicate` on a thread of its own, so
-    a cancel or a timeout is seen even while a write or a read is blocked."""
+    its end. Each pipe is served on a thread of its own, so a cancel or a
+    timeout is seen even while a write or a read is blocked. On every way out
+    the child is either gone or killed and waited for; one that cannot be
+    confirmed gone is `orphan`, which the call policy never retries."""
     # The daemon runs under pythonw: without CREATE_NO_WINDOW every call would
     # open a console window of its own.
     group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
              if os.name == "nt" else {"start_new_session": True})
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             cwd=cwd, env=env, **group)
-    box = {}
-
-    def serve():
-        try:
-            box["out"] = proc.communicate(data)
-        except (OSError, ValueError):            # a pipe broken by the kill
-            box["broken"] = True
-
-    t = threading.Thread(target=serve, name="distill-call", daemon=True)
-    t.start()
+    box, over = {}, threading.Event()
+    pumps = [threading.Thread(target=_feed, args=(proc.stdin, data), name="distill-call", daemon=True),
+             threading.Thread(target=_drain, args=(proc.stdout, box, "out", over), name="distill-call", daemon=True),
+             threading.Thread(target=_drain, args=(proc.stderr, box, "err", over), name="distill-call", daemon=True)]
+    for t in pumps:
+        t.start()
     deadline, why = time.monotonic() + timeout, ""
-    while t.is_alive():
+    while any(t.is_alive() for t in pumps) or proc.poll() is None:
         left = deadline - time.monotonic()
         if left <= 0:
             why = "timeout"
         elif cancel is not None and cancel.is_set():
             why = "cancelled"
+        elif over.is_set():
+            why = "too_big"
+        elif box.get("broken"):
+            why = "os"
         if why:
             break
-        t.join(min(left, _POLL))
+        alive = [t for t in pumps if t.is_alive()]
+        if alive:
+            alive[-1].join(min(left, _POLL))
+        else:
+            try:
+                proc.wait(min(left, _POLL))
+            except subprocess.TimeoutExpired:
+                pass
     if why:
         _kill_tree(proc)
     # Reaped, bounded: a grandchild that escaped the tree may hold the pipes
     # open, and must not hold the caller too.
-    t.join(_REAP)
-    try:
-        proc.wait(_REAP)
-    except subprocess.TimeoutExpired:
-        pass
+    for t in pumps:
+        t.join(_REAP)
+    if not _gone(proc):
+        _kill_tree(proc)
+        if not _gone(proc):
+            return "orphan", -1, b""
     if why:
         return why, -1, b""
     if "out" not in box:
         return "os", -1, b""
-    return "", proc.returncode, box["out"][0]
+    return "", proc.returncode, box["out"]
 
 
 def claude_call(model: str, prompt: str, timeout: float = 900, command: list[str] | None = None,

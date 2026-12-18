@@ -76,6 +76,8 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None)
             return r["text"]
         if r["error"] == "cancelled":
             raise Cancelled(f"summary {n} {which}")
+        if r["error"] == "orphan":          # a child may still run: never a second one beside it
+            raise CallFailed(f"summary {n} {which}: orphan", "orphan")
     # The state is cumulative: a summary skipped would silently change every later one.
     raise CallFailed(f"summary {n} {which}: {error}", category)
 

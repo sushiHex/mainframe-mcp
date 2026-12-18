@@ -278,6 +278,68 @@ def test_the_call_policy_never_retries_a_real_cancelled_call(tmp_path, monkeypat
     assert all(gone(p) for p in read_pids(pids, 1, within=0))
 
 
+def test_a_failure_serving_the_pipes_kills_the_child_before_returning(tmp_path, monkeypatch):
+    """The call must never return with its child still running: the policy
+    would launch the retry beside it."""
+    import subprocess
+
+    class Unreadable:
+        def __init__(self, real):
+            self.real = real
+
+        def read1(self, n=-1):
+            raise OSError("the pipe broke")
+        read = read1
+
+        def close(self):
+            self.real.close()
+
+    class Broken(subprocess.Popen):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            if self.stdout is not None:                       # not taskkill's own Popen
+                self.stdout = Unreadable(self.stdout)
+                started.append(self.pid)
+
+        def communicate(self, *a, **kw):
+            raise OSError("the pipe broke")
+    started = []
+    monkeypatch.setattr(runner.subprocess, "Popen", Broken)
+    command, _ = child(tmp_path, monkeypatch, "sleep")
+    r = runner.claude_call("haiku", "p", command=command, timeout=60)
+    assert r["error"] == "os" and gone(started[0], within=1.0)
+
+
+def test_output_past_the_cap_kills_the_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_CAP", 2 * 1024 * 1024)       # the child answers 5 MiB
+    command, pids = child(tmp_path, monkeypatch, "big")
+    r = runner.claude_call("haiku", "y" * 10, command=command, timeout=60)
+    assert r == {"ok": False, "text": "", "cost_usd": 0.0, "error": "too_big"}
+    assert gone(read_pids(pids, 1, within=0)[0])
+
+
+def test_a_child_that_cannot_be_killed_is_an_orphan_and_never_retried(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "sleep")
+    monkeypatch.setattr(runner, "_kill_tree", lambda proc: None)      # the kill fails
+    monkeypatch.setattr(runner, "_REAP", 0.2)
+    attempts, lines = [], []
+
+    def call(model, prompt):
+        attempts.append(model)
+        return runner.claude_call(model, prompt, command=command, timeout=0.5)
+    try:
+        with pytest.raises(session.CallFailed) as e:
+            session.ask(call, "haiku", "extract", 1, "p", lines.append)
+        assert e.value.category == "orphan" and attempts == ["haiku"]
+        assert [x["error"] for x in lines] == ["orphan"]
+    finally:
+        for pid in read_pids(pids, 1, within=0):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows creation flags")
 def test_no_child_opens_a_console_window(monkeypatch):
     """The daemon runs under pythonw: a console child would open a window per
