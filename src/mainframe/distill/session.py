@@ -1,0 +1,352 @@
+"""One session's distillation on disk, advanced one summary at a time.
+
+The record is replay's layout, so the gate's tools read it unchanged:
+
+    <id>/session.json               the commit point (schema 1)
+    <id>/summaries/summary-NN.md    each summary as the model saw it, scrubbed
+    <id>/run-1/calls.jsonl          every call of every committed step, replies in full
+    <id>/run-1/steps.jsonl          one line per committed step
+    <id>/run-1/state-NN.json        the state after step NN, named by session.json
+    <id>/run-1/state.json           a copy of it, refreshed after every commit
+
+A step writes its summary and state under new names, appends its lines, then
+rewrites session.json naming them, with the cursor just past that summary:
+that one atomic write commits it. A crash before it leaves the old commit in
+force and the summary runs again (its calls repeat, already counted by the
+budget); lines a crashed commit appended are cut off by the next one.
+A record that does not validate is blocked and kept as it is, never started
+again from empty: the state is cumulative.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+from mainframe.core.secrets import scrub_secrets
+from mainframe.distill import loop, source
+from mainframe.memory.atomic import write_atomic
+
+SCHEMA = 1
+STATUSES = ("active", "blocked", "changed", "frozen")
+RUN = "run-1"
+ATTEMPTS = 2            # one retry: a transient failure is common, a second is not
+_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_STATE_KEYS = frozenset(loop.new_state())
+
+
+class CallFailed(Exception):
+    def __init__(self, message: str, category: str):
+        super().__init__(message)
+        self.category = category
+
+
+class Cancelled(Exception):
+    """The call was cancelled (the daemon is stopping): never retried."""
+
+
+class Exhausted(Exception):
+    """The budget refused a call: the step waits, it has not failed."""
+
+
+# --- the per-call policy, shared with replay -------------------------------
+
+def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None) -> str:
+    """The reply text of a good call. Each attempt is reserved first, when a
+    budget is given, and recorded; a failed call and a reply the loop cannot
+    parse both count."""
+    for _ in range(ATTEMPTS):
+        if reserve is not None and not reserve():
+            raise Exhausted(f"summary {n} {which}")
+        r = call(model, prompt)
+        error, category = (r["error"] or "failed"), "call"
+        if r["ok"]:
+            try:
+                loop.parse(r["text"], loop.OPS[which])
+                error = ""
+            except loop.BadReply as e:
+                error, category = str(e), "bad_reply"
+        record({"summary": n, "pass": which, "model": model, "ok": not error, "cost_usd": r["cost_usd"],
+                "error": error, "reply": r["text"] if r["ok"] else None})
+        if not error:
+            return r["text"]
+        if r["error"] == "cancelled":
+            raise Cancelled(f"summary {n} {which}")
+    # The state is cumulative: a summary skipped would silently change every later one.
+    raise CallFailed(f"summary {n} {which}: {error}", category)
+
+
+def run_step(state: dict, text: str, n: int, call, record, extract_model: str, audit_model: str,
+             reserve=None) -> tuple[dict, dict]:
+    return loop.step(state, text, n, lambda p: ask(call, extract_model, "extract", n, p, record, reserve),
+                     lambda p: ask(call, audit_model, "audit", n, p, record, reserve))
+
+
+def step_line(n: int, state: dict, report: dict) -> dict:
+    return {"summary": n, **report, "live": len(state["accepted"]), "pending": len(state["pending"])}
+
+
+def write_summary(directory: Path, n: int, s: source.Summary, text: str):
+    write_atomic(Path(directory) / f"summary-{n:02d}.md", f"<!-- {s.timestamp} {s.uuid} -->\n{text}")
+
+
+def _append(path: Path, records) -> int:
+    """Appends JSON lines, durably; returns the file's new length."""
+    with open(path, "ab") as f:
+        f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+        return f.tell()
+
+
+def _truncate(path: Path, size: int):
+    """Cuts off what a crashed commit appended past the committed length."""
+    try:
+        with open(path, "r+b") as f:
+            if f.seek(0, 2) > size:
+                f.truncate(size)
+    except FileNotFoundError:
+        if size:
+            raise
+
+
+def running_pin() -> tuple[str, str]:
+    """The prompts and the rules that apply replies: a session is continued
+    only by the code that started it. Line endings aside, as a checkout's."""
+    return loop.PROMPT_VERSION, hashlib.sha256(Path(loop.__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+# --- the record ------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Outcome:
+    kind: str               # step idle exhausted failed cancelled changed frozen blocked
+    category: str = ""      # for failed: call bad_reply io unreadable budget
+    summary: int = 0
+    report: dict | None = None
+
+
+@dataclass
+class Session:
+    dir: Path
+    meta: dict              # session.json as committed; {} when it could not be read
+    state: dict | None
+    blocked: str = ""       # why load refused the record; it stays on disk as found
+
+    @property
+    def status(self) -> str:
+        return "blocked" if self.blocked else self.meta["status"]
+
+    @property
+    def run(self) -> Path:
+        return self.dir / RUN
+
+    def cursor(self) -> source.Cursor:
+        c = self.meta["cursor"]
+        return source.Cursor(c["offset"], c["head"], c["tail"], frozenset(c["seen"]))
+
+
+def _cursor(c: source.Cursor) -> dict:
+    return {"offset": c.offset, "head": c.head, "tail": c.tail, "seen": sorted(c.seen)}
+
+
+def identity(transcript) -> dict:
+    with open(transcript, "rb") as f:
+        size = f.seek(0, 2)
+        return {"size_at_takeup": size, "head": source._fingerprint(f, 0, min(size, source._EDGE))}
+
+
+def scan(root) -> tuple[list[str], list[str]]:
+    """(session ids, every other name): the sessions directory holds nothing else."""
+    root = Path(root)
+    if not root.is_dir():
+        return [], []
+    ids, other = [], []
+    for p in sorted(root.iterdir(), key=lambda p: p.name):
+        (ids if _ID.fullmatch(p.name) and p.is_dir() else other).append(p.name)
+    return ids, other
+
+
+def create(root, session_id: str, project: str, transcript, pin: tuple[str, str] | None = None) -> Session:
+    """A new, empty record; refuses an id that exists, whatever its state."""
+    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
+        raise ValueError(f"not a session id: {session_id!r}")
+    root = Path(root)
+    final = root / session_id
+    if final.exists():
+        raise FileExistsError(final)
+    prompt_version, loop_sha256 = pin or running_pin()
+    meta = {"schema": SCHEMA, "session": session_id, "project": project, "transcript": source._path(transcript),
+            "identity": identity(transcript), "prompt_version": prompt_version, "loop_sha256": loop_sha256,
+            "cursor": _cursor(source.Cursor()), "steps": 0, "state": None, "logs": {"calls": 0, "steps": 0},
+            "step_date": None, "steps_on_date": 0, "status": "active", "reason": ""}
+    # Built aside and renamed into place: a creation that dies half-way never
+    # leaves a session directory without its session.json.
+    tmp = root / f".{session_id}.tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    (tmp / "summaries").mkdir(parents=True)
+    (tmp / RUN).mkdir()
+    write_atomic(tmp / "session.json", json.dumps(meta, indent=1))
+    os.rename(tmp, final)
+    return Session(final, meta, loop.new_state())
+
+
+def _n(v) -> bool:
+    return type(v) is int and v >= 0
+
+
+def _invalid(meta, session_id: str, project, transcript) -> str:
+    if not isinstance(meta, dict):
+        return "session.json is not an object"
+    if meta.get("schema") != SCHEMA:
+        return "unknown schema"
+    if meta.get("session") != session_id:
+        return "names another session"
+    cur, ident, logs, steps = meta.get("cursor"), meta.get("identity"), meta.get("logs"), meta.get("steps")
+    texts = ("project", "transcript", "prompt_version", "loop_sha256", "reason")
+    if not (all(isinstance(meta.get(k), str) for k in texts)
+            and meta.get("status") in STATUSES and _n(steps) and _n(meta.get("steps_on_date"))
+            and (meta.get("step_date") is None or isinstance(meta["step_date"], str))
+            and isinstance(ident, dict) and _n(ident.get("size_at_takeup")) and isinstance(ident.get("head"), str)
+            and isinstance(logs, dict) and _n(logs.get("calls")) and _n(logs.get("steps"))
+            and isinstance(cur, dict) and _n(cur.get("offset")) and isinstance(cur.get("head"), str)
+            and isinstance(cur.get("tail"), str) and isinstance(cur.get("seen"), list)
+            and all(isinstance(u, str) for u in cur["seen"])):
+        return "malformed session.json"
+    if len(set(cur["seen"])) != len(cur["seen"]) or len(cur["seen"]) != steps:
+        return "cursor does not match the steps"
+    if meta.get("state") != (f"state-{steps:02d}.json" if steps else None):
+        return "state does not match the steps"
+    if project is not None and meta["project"] != project:
+        return "bound to another project"
+    if transcript is not None and meta["transcript"] != source._path(transcript):
+        return "bound to another transcript"
+    return ""
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def load(root, session_id: str, project: str | None = None, transcript=None) -> Session:
+    """The committed record, or one marked blocked with the reason; never
+    raises for what is on disk, and never writes."""
+    d = Path(root) / str(session_id)
+    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
+        return Session(d, {}, None, blocked="not a session id")
+    meta = {}
+    try:
+        meta = json.loads((d / "session.json").read_text(encoding="utf-8"))
+        why = _invalid(meta, session_id, project, transcript)
+        if why:
+            return Session(d, meta if isinstance(meta, dict) else {}, None, blocked=why)
+        state = loop.new_state()
+        if meta["steps"]:
+            state = json.loads((d / RUN / meta["state"]).read_text(encoding="utf-8"))
+            if not (isinstance(state, dict) and set(state) == _STATE_KEYS):
+                return Session(d, meta, None, blocked="malformed state")
+            if not (d / "summaries" / f"summary-{meta['steps']:02d}.md").is_file():
+                return Session(d, meta, None, blocked="summary missing")
+        if _size(d / RUN / "calls.jsonl") < meta["logs"]["calls"] or \
+                _size(d / RUN / "steps.jsonl") < meta["logs"]["steps"]:
+            return Session(d, meta, None, blocked="committed lines missing")
+    except (OSError, ValueError) as e:
+        return Session(d, meta if isinstance(meta, dict) else {}, None, blocked=f"unreadable: {type(e).__name__}")
+    return Session(d, meta, state)
+
+
+def _save(s: Session, meta: dict):
+    write_atomic(s.dir / "session.json", json.dumps(meta, indent=1))
+    s.meta = meta
+
+
+def _mark(s: Session, status: str, reason: str) -> Outcome:
+    try:
+        _save(s, dict(s.meta, status=status, reason=reason))
+    except OSError:
+        return Outcome("failed", "io")
+    return Outcome(status, reason)
+
+
+def _tidy(s: Session):
+    """Derived files: older states pruned, state.json the committed state.
+    Redone before every step, so a crash just after a commit heals."""
+    name = s.meta["state"]
+    try:
+        for p in s.run.glob("state-*.json"):
+            if p.name != name:
+                p.unlink()
+        if name:
+            body = (s.run / name).read_bytes()
+            current = s.run / "state.json"
+            if not current.is_file() or current.read_bytes() != body:
+                write_atomic(current, body.decode("utf-8"))
+    except OSError:
+        pass                                    # derived only: the next step retries
+
+
+def _commit(s: Session, n: int, summary: source.Summary, text: str, state: dict, report: dict,
+            calls: list, checkpoint: source.Cursor, today: str):
+    logs = s.meta["logs"]
+    _truncate(s.run / "calls.jsonl", logs["calls"])
+    _truncate(s.run / "steps.jsonl", logs["steps"])
+    write_summary(s.dir / "summaries", n, summary, text)
+    name = f"state-{n:02d}.json"
+    write_atomic(s.run / name, json.dumps(state, indent=1, ensure_ascii=False))
+    calls_end = _append(s.run / "calls.jsonl", calls)
+    steps_end = _append(s.run / "steps.jsonl", [step_line(n, state, report)])
+    on_date = s.meta["steps_on_date"] + 1 if s.meta["step_date"] == today else 1
+    _save(s, dict(s.meta, steps=n, state=name, cursor=_cursor(checkpoint),         # the commit
+                  logs={"calls": calls_end, "steps": steps_end}, step_date=today, steps_on_date=on_date))
+    s.state = state
+    _tidy(s)
+
+
+def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_model: str = "sonnet",
+               pin: tuple[str, str] | None = None) -> Outcome:
+    """Apply the next summary of the session's transcript, if any, and commit
+    it. `call(model, prompt)` is `claude_call`'s shape; every attempt is
+    reserved on `budget` first."""
+    if s.blocked:
+        return Outcome("blocked", s.blocked)
+    if s.meta["status"] != "active":
+        return Outcome(s.meta["status"], s.meta["reason"])
+    if (s.meta["prompt_version"], s.meta["loop_sha256"]) != (pin or running_pin()):
+        return _mark(s, "frozen", "prompts or loop changed since take-up")
+    _tidy(s)
+    try:
+        pairs, final = source.checkpoints(s.meta["transcript"], s.cursor())
+    except source.TranscriptChanged:
+        # Nothing is retired: what was committed stays as it was.
+        return _mark(s, "changed", "the transcript's consumed bytes changed")
+    except OSError:
+        return Outcome("failed", "unreadable")
+    if not pairs:
+        if final.offset != s.meta["cursor"]["offset"]:     # trailing records: never read twice
+            try:
+                _save(s, dict(s.meta, cursor=_cursor(final)))
+            except OSError:
+                return Outcome("failed", "io")
+        return Outcome("idle")
+    if not budget.can_start():
+        return Outcome("failed", "budget") if budget.fault else Outcome("exhausted")
+    summary, checkpoint = pairs[0]
+    n, text, calls = s.meta["steps"] + 1, scrub_secrets(summary.text), []
+    try:
+        state, report = run_step(s.state, text, n, call, calls.append, extract_model, audit_model, budget.reserve)
+    except Exhausted:
+        return Outcome("failed", "budget", n) if budget.fault else Outcome("exhausted", summary=n)
+    except Cancelled:
+        return Outcome("cancelled", summary=n)
+    except CallFailed as e:
+        return Outcome("failed", e.category, n)
+    try:
+        _commit(s, n, summary, text, state, report, calls, checkpoint, budget.today().isoformat())
+    except OSError:
+        return Outcome("failed", "io", n)
+    return Outcome("step", summary=n, report=report)
