@@ -90,6 +90,8 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None,
             raise Cancelled(f"summary {n} {which}")
         if r["error"] == "orphan":          # a child may still run: never a second one beside it
             raise CallFailed(f"summary {n} {which}: orphan", "orphan")
+        if r["error"] == "too_big":         # a runaway answer is not transient: never asked twice
+            raise CallFailed(f"summary {n} {which}: too_big", "too_big")
     # The state is cumulative: a summary skipped would silently change every later one.
     raise CallFailed(f"summary {n} {which}: {error}", category)
 

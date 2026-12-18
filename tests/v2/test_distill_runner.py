@@ -361,3 +361,82 @@ def test_no_child_opens_a_console_window(monkeypatch):
     monkeypatch.setattr(runner.subprocess, "run", run)
     runner._kill_tree(type("Proc", (), {"pid": 1, "kill": lambda self: None})())
     assert seen["taskkill"] & subprocess.CREATE_NO_WINDOW
+
+
+def kill_all(pids: Path):
+    for pid in ([int(x) for x in pids.read_text(encoding="utf-8").split()] if pids.exists() else []):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def test_a_pump_that_cannot_start_never_leaves_the_child_running(tmp_path, monkeypatch):
+    """Everything after the child starts is inside one cleanup: a pump
+    thread that cannot start still kills and reaps it."""
+    real, made = threading.Thread, []
+
+    class Failing(real):
+        def start(self):
+            if self.name == "distill-call":
+                made.append(self)
+                if len(made) == 2:
+                    raise RuntimeError("can't start new thread")
+            super().start()
+    command, pids = child(tmp_path, monkeypatch, "sleep")
+    monkeypatch.setattr(runner.threading, "Thread", Failing)
+    try:
+        r = runner.claude_call("haiku", "p", command=command, timeout=60)
+        assert r["error"] == "os" and gone(read_pids(pids, 1)[0])
+    finally:
+        kill_all(pids)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the tree is confirmed by parent links on Windows")
+def test_a_descendant_the_root_kill_missed_is_killed_and_confirmed_gone(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "tree")
+    monkeypatch.setattr(runner, "_kill_tree", lambda proc: proc.kill())     # the child only
+    monkeypatch.setattr(runner, "_REAP", 1.0)
+    try:
+        r = runner.claude_call("haiku", "p", command=command, timeout=2)
+        assert r["error"] == "timeout"
+        assert all(gone(p) for p in read_pids(pids, 2, within=0))
+    finally:
+        kill_all(pids)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the tree is confirmed by parent links on Windows")
+def test_a_descendant_that_outlives_every_kill_is_an_orphan(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "tree")
+    monkeypatch.setattr(runner, "_kill_tree", lambda proc: proc.kill())     # the grandchild survives it
+    monkeypatch.setattr(runner, "_kill_pid", lambda pid: None, raising=False)
+    monkeypatch.setattr(runner, "_REAP", 0.5)
+    try:
+        assert runner.claude_call("haiku", "p", command=command, timeout=2)["error"] == "orphan"
+    finally:
+        kill_all(pids)
+
+
+def test_an_overflow_seen_only_as_the_pumps_end_is_never_a_success(tmp_path, monkeypatch):
+    real = runner._drain
+
+    def late(stream, box, key, over):
+        real(stream, box, key, threading.Event())
+        if key == "err":
+            time.sleep(0.3)             # the child has exited by now
+            over.set()                  # and the flag lands as the last pump ends: no loop pass sees it
+    monkeypatch.setattr(runner, "_drain", late)
+    command, _ = fake(tmp_path, monkeypatch, "ok")
+    r = runner.claude_call("haiku", "p", command=command, timeout=60)
+    assert r == {"ok": False, "text": "", "cost_usd": 0.0, "error": "too_big"}
+
+
+def test_too_big_is_never_retried_and_reaches_the_caller_as_too_big():
+    attempts, lines = [], []
+
+    def call(model, prompt):
+        attempts.append(model)
+        return {"ok": False, "text": "", "cost_usd": 0.0, "error": "too_big"}
+    with pytest.raises(session.CallFailed) as e:
+        session.ask(call, "haiku", "extract", 1, "p", lines.append)
+    assert e.value.category == "too_big" and attempts == ["haiku"]

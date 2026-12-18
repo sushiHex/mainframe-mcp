@@ -13,7 +13,8 @@ Each round advances every eligible session by at most one summary, starting
 one session further on each round, so a long backlog cannot starve the others
 of the day's budget. A failing session cools down on its own streak and
 deadline; another's success never resets it. Spent budget suspends the work
-until the next day, and is not a failure.
+until the next day, and is not a failure. A call whose process tree cannot
+be confirmed gone (`orphan`) halts every launch until the daemon restarts.
 
 The distill directory, `<mainframe_dir>/distill/` (never inside a Git
 checkout: the worker refuses to start there):
@@ -87,6 +88,10 @@ class Distiller:
         self._last_pass = None
         self._last_error = ""
         self._refused_why = ""                           # why the worker refused to start, a category
+        # Why no call is launched any more, until the daemon restarts: "orphan"
+        # (a child's tree could not be confirmed gone, and another must never
+        # run beside it).
+        self._halted = ""
         self._snap_lock = threading.Lock()
         self._snapshot = {"mode": self.mode, "initializing": True, "prompt_version": self.pin[0], "refused": ""}
 
@@ -162,7 +167,7 @@ class Distiller:
         if order:
             order = self._rotate(order)
         for sid in order:
-            if self._stopping.is_set():
+            if self._stopping.is_set() or self._halted:
                 break
             name, path = live[sid]
             s = self._sessions[sid]
@@ -269,6 +274,10 @@ class Distiller:
                        live=len(s.state["accepted"]), pending=len(s.state["pending"]))
         elif o.kind == "failed" and o.category == "budget" and not o.summary:
             self._suspend()                   # refused before any call: the budget's fault, not the session's
+        elif o.kind == "failed" and o.category == "orphan":
+            self._halted = self._last_error = "orphan"
+            logger.warning("distiller halted: a call's process tree could not be confirmed gone")
+            self._emit("distill.orphan", project, session=sid, summary=o.summary)
         elif o.kind == "failed":
             # retry_cooldown floors at 60 s even for 0 failures: only a real streak cools down.
             n = self._failures[sid] = self._failures.get(sid, 0) + 1
@@ -441,7 +450,8 @@ class Distiller:
                 "budget": {"limit": self.budget.limit, "remaining": remaining,
                            "suspended": remaining < budget_mod.STEP_CALLS, "fault": fault},
                 "clock_skew": self.budget.clock_skew, "last_pass": self._last_pass,
-                "last_error": self._last_error, "prompt_version": self.pin[0], "refused": self._refused_why}
+                "last_error": self._last_error, "prompt_version": self.pin[0], "refused": self._refused_why,
+                "halted": self._halted}
         with self._snap_lock:
             self._snapshot = snap
 

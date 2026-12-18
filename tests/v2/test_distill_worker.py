@@ -760,3 +760,29 @@ def test_status_snapshots_are_consistent_under_concurrent_reads(tmp_path, cfg):
         assert env.d.stop(timeout=10)
     assert env.d.status()["steps_today"] == 15 and not problems and seen
     assert env.d.status()["worker_alive"] is False
+
+
+# --- round 2 ----------------------------------------------------------------
+
+def tagged(tag):
+    """A fake call failing with `error` for the summaries that carry `tag`."""
+    return lambda error: Model(fail=lambda m, p: error if tag in p.rsplit("SUMMARY:", 1)[1] else None)
+
+
+def test_an_orphan_stops_every_launch_until_the_daemon_restarts(tmp_path, cfg):
+    model = tagged("AAA")("orphan")
+    env = make(tmp_path, cfg, model=model)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    env.d.run_round()
+    assert len(model.attempts) == 1                       # B is never launched beside A's child
+    env.mono.t += 10 ** 6                                 # past every cooldown
+    env.d.run_round()
+    assert len(model.attempts) == 1 and meta(env, SIDS[1])["steps"] == 0
+    assert env.d.status()["halted"] == "orphan"
+    assert [e["session"] for e in kinds(env, "distill.orphan")] == [SIDS[0]]
+    model.fail = None
+    env.d = distiller(env)                                # a restart lifts it
+    env.d.run_round()
+    assert meta(env, SIDS[1])["steps"] == 1 and env.d.status()["halted"] == ""
