@@ -77,6 +77,29 @@ def test_a_replaced_transcript_is_reported_even_when_it_is_longer(tmp_path):
         source.read_summaries(p, cursor)
 
 
+def test_each_summary_carries_the_cursor_just_past_its_record(tmp_path):
+    """A checkpoint resumes exactly as if the read had stopped there: the next
+    read yields what follows, and nothing before it."""
+    p = write(tmp_path / "s.jsonl", [rec(type="user", uuid="x0", message={"content": "hi"}),
+                                     summary("u1", "first"), rec(type="assistant", uuid="x1"),
+                                     summary("u2", "second"), rec(type="assistant", uuid="x2")],
+              tail=summary("u3", "third")[:20])
+    start = source.Cursor(seen=frozenset({"old"}))
+    pairs, final = source.checkpoints(p, start)
+    assert [s.uuid for s, _ in pairs] == ["u1", "u2"]
+    data = p.read_bytes()
+    for (s, c), end in zip(pairs, (summary("u1", "first"), summary("u2", "second"))):
+        assert c.offset == data.index(end.encode("utf-8")) + len(end) + 1
+    first, second = pairs[0][1], pairs[1][1]
+    assert first.seen == {"old", "u1"} and second.seen == {"old", "u1", "u2"}
+    with open(p, "rb") as f:
+        assert (first.head, first.tail) == source._edges(f, first.offset)
+    assert [s.uuid for s in source.read_summaries(p, first)[0]] == ["u2"]
+    assert source.read_summaries(p, second)[0] == []
+    assert final.offset == len(data) - 20 and final.seen == second.seen     # trailing records still consumed
+    assert source.read_summaries(p, start) == ([s for s, _ in pairs], final)
+
+
 def test_malformed_and_unrelated_lines_are_skipped(tmp_path):
     p = write(tmp_path / "s.jsonl", [
         "not json", '{"isCompactSummary": "yes"',

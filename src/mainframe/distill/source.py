@@ -130,7 +130,15 @@ def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Curs
     cursor after them. Raises TranscriptChanged if the bytes the cursor
     consumed changed, and lets an OSError (a sharing violation on Windows)
     propagate, so the caller retries without advancing."""
-    found, seen, offset = [], set(cursor.seen), cursor.offset
+    pairs, final = checkpoints(path, cursor)
+    return [s for s, _ in pairs], final
+
+
+def checkpoints(path, cursor: Cursor = Cursor()) -> tuple[list[tuple[Summary, Cursor]], Cursor]:
+    """As `read_summaries`, with each summary paired with the cursor just past
+    its own record: the point to resume from once that summary, and nothing
+    after it, has been applied."""
+    found, ends, seen, offset = [], [], set(cursor.seen), cursor.offset
     with open(path, "rb") as f:
         size = f.seek(0, 2)
         if offset and (size < offset or _edges(f, offset) != (cursor.head, cursor.tail)):
@@ -152,4 +160,8 @@ def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Curs
             if uuid and uuid not in seen and text.strip():
                 seen.add(uuid)
                 found.append(Summary(uuid, str(rec.get("timestamp") or ""), text))
-        return found, Cursor(offset, *_edges(f, offset), frozenset(seen))
+                ends.append((offset, frozenset(seen)))
+        # Fingerprinted after the loop: seeking inside `for line in f` would
+        # break its read-ahead. Consumed bytes are never rewritten by an append.
+        pairs = [(s, Cursor(end, *_edges(f, end), done)) for s, (end, done) in zip(found, ends)]
+        return pairs, Cursor(offset, *_edges(f, offset), frozenset(seen))
