@@ -48,6 +48,17 @@ def test_a_partial_last_record_is_left_for_the_next_pass(tmp_path):
     assert [s.uuid for s in again] == ["u2"] and end.offset == p.stat().st_size
 
 
+def test_cursor_at_starts_at_the_next_record_boundary(tmp_path):
+    p = write(tmp_path / "s.jsonl", [rec(type="user", uuid="x0"), summary("u1", "first"), summary("u2", "second")])
+    lines = p.read_bytes().split(b"\n")
+    first = len(lines[0]) + 1
+    assert source.cursor_at(p, first).offset == first                     # on a boundary: kept
+    mid = source.cursor_at(p, first + 3)                                   # inside u1's record: past it
+    assert mid.offset == first + len(lines[1]) + 1
+    assert [s.uuid for s in source.read_summaries(p, mid)[0]] == ["u2"]
+    assert source.cursor_at(p, 0).offset == 0 and source.cursor_at(p, 10 ** 9).offset == p.stat().st_size
+
+
 def test_a_shrunk_transcript_is_reported_never_read_as_empty(tmp_path):
     p = write(tmp_path / "s.jsonl", [summary("u1", "first"), summary("u2", "second")])
     _, cursor = source.read_summaries(p)

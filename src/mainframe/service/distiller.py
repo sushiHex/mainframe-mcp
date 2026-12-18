@@ -1,0 +1,337 @@
+"""The distiller in the daemon, shadow mode: the compaction summaries of the
+allowlisted projects are distilled as they appear, and nothing is published.
+
+Take-up is by baseline, not by mtime. When a project is enabled, the size of
+every transcript it already has is recorded in `distill/baseline.json` before
+any of them is read. A transcript is taken up when it is new, or when it grows
+past its baseline AND a new complete compaction summary appears past it; it is
+then read from its start, because the state is cumulative. A scan that fails
+is retried, never recorded as empty: an empty baseline would take up every old
+transcript as new.
+
+Each round advances every eligible session by at most one summary, starting
+one session further on each round, so a long backlog cannot starve the others
+of the day's budget. A failing session cools down on its own streak and
+deadline; another's success never resets it. Spent budget suspends the work
+until the next day, and is not a failure.
+
+Ownership: one worker thread, started by `Daemon._start` and stopped first by
+`Daemon._stop`; the daemon keeps `.daemon.lock` until the thread has exited.
+Status is an immutable snapshot the worker swaps in after each change, so a
+reader never scans or waits. Events and status carry ids, numbers and
+categories only: never exception text, which can quote the model's reply.
+"""
+import copy
+import json
+import logging
+import math
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from mainframe.distill import budget as budget_mod
+from mainframe.distill import session, source
+from mainframe.distill.runner import claude_call
+from mainframe.memory.atomic import write_atomic
+from mainframe.service.scheduler import retry_cooldown
+
+logger = logging.getLogger(__name__)
+BASELINE_SCHEMA = 1
+MIN_WAKE_SECONDS = 1.0
+
+
+def _key(path) -> str:
+    return str(path).replace("\\", "/").casefold()
+
+
+class Distiller:
+    def __init__(self, config: dict, lanes, events, *, call=None, projects_dir=None, today=None,
+                 clock=time.monotonic, pin: tuple[str, str] | None = None):
+        cfg = config["distill"]
+        self.mode, self.allow, self.interval = cfg["mode"], list(cfg["projects"]), 60.0 * cfg["interval_minutes"]
+        self.lanes, self.events = lanes, events
+        self.root = Path(config["paths"]["mainframe_dir"]) / "distill"
+        self.sessions_root = self.root / "sessions"
+        self.projects_dir = Path(projects_dir) if projects_dir is not None else Path.home() / ".claude" / "projects"
+        self.budget = budget_mod.Budget(self.root / "budget.json", cfg["max_calls_per_day"], clock=today)
+        # The code in memory, pinned once: a wheel installed under a running
+        # daemon changes loop.py on disk, not what this process runs.
+        self.pin = pin or session.running_pin()
+        self._call, self._clock = call or claude_call, clock
+        self.cancel = threading.Event()          # handed to every call: a stop kills the child
+        self._stopping = threading.Event()
+        self._thread = None
+        self._sessions: dict[str, session.Session] = {}
+        self._hydrated = False
+        self._failures: dict[str, int] = {}
+        self._deadline: dict[str, float] = {}
+        self._scanned: dict[str, source.Cursor] = {}     # how far a baselined transcript's growth was read
+        self._turn = 0
+        self._projects: list[str] = []
+        self._suspended_on = None
+        self._last_pass = None
+        self._last_error = ""
+        self._snap_lock = threading.Lock()
+        self._snapshot = {"mode": self.mode, "initializing": True, "prompt_version": self.pin[0]}
+
+    # ---- lifecycle ----
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="distiller", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout=None) -> bool:
+        """Ask the worker to stop, cancelling its call; True once it is gone."""
+        self._stopping.set()
+        self.cancel.set()
+        return self.join(timeout)
+
+    def join(self, timeout=None) -> bool:
+        t = self._thread
+        if t is None:
+            return True
+        t.join(timeout)
+        return not t.is_alive()
+
+    def _run(self):
+        while not self._stopping.is_set():
+            try:
+                worked = self.run_round()
+            except Exception as e:        # a defect, or an unreadable sessions directory: retried
+                worked = False
+                self._last_error = "unreadable" if isinstance(e, OSError) else "internal"
+                logger.warning("distiller round failed: %s", type(e).__name__)
+                self._publish_quietly()
+            if not worked:
+                self._stopping.wait(self.wake_in())
+
+    def wake_in(self) -> float:
+        """min(interval, the earliest cooldown still ahead)."""
+        now = self._clock()
+        ahead = [d - now for d in self._deadline.values() if d > now]
+        return max(MIN_WAKE_SECONDS, min([self.interval, *ahead]))
+
+    # ---- one round ----
+
+    def run_round(self) -> bool:
+        """Take up what appeared, then advance each eligible session by at most
+        one summary. True when a summary was committed (more may be waiting)."""
+        if not self._hydrated:
+            self._hydrate()
+        projects = {}
+        for name in self.allow:
+            d = None if self.lanes.excluded(name) else self.lanes.project_dir(name)
+            if d is not None:
+                projects[name] = d
+        self._projects = sorted(projects)
+        sizes = self._baseline(projects)
+        found = source.transcripts(self.projects_dir, {n: projects[n] for n in sizes}) if sizes else {}
+        live = {}
+        for name, paths in found.items():
+            for p in paths:
+                live.setdefault(p.stem, (name, p))
+        for sid, (name, p) in live.items():
+            if sid not in self._sessions:
+                self._take_up(sid, name, p, sizes[name])
+        now = self._clock()
+        active = {sid for sid in live if sid in self._sessions and self._sessions[sid].status == "active"}
+        # A cooldown outlives only an eligible session: no other may wake the worker.
+        self._deadline = {k: v for k, v in self._deadline.items() if k in active}
+        order = sorted(sid for sid in active if self._deadline.get(sid, -math.inf) <= now)
+        worked = False
+        if order and not self.budget.can_start():
+            self._suspend()
+            order = []
+        if order:
+            k = self._turn % len(order)
+            order, self._turn = order[k:] + order[:k], self._turn + 1
+        for sid in order:
+            if self._stopping.is_set():
+                break
+            name, path = live[sid]
+            s = self._sessions[sid]
+            o = session.bind(s, name, path) or session.apply_next(s, self._ask, self.budget, pin=self.pin)
+            self._publish()
+            self._note(sid, name, s, o)                   # after the commit: an event never re-runs a step
+            worked |= o.kind == "step"
+            if o.kind in ("exhausted", "cancelled"):
+                break
+        self._last_pass = datetime.now().isoformat(timespec="seconds")
+        self._publish()
+        return worked
+
+    def _ask(self, model: str, prompt: str) -> dict:
+        return self._call(model, prompt, cancel=self.cancel)
+
+    def _hydrate(self):
+        ids, _ = session.scan(self.sessions_root)
+        for sid in ids:
+            s = self._sessions[sid] = session.load(self.sessions_root, sid)
+            if s.blocked:
+                self._emit("distill.blocked", s.meta.get("project"), session=sid, reason=s.blocked)
+        self._hydrated = True
+        self._publish()
+
+    def _note(self, sid: str, project: str, s: session.Session, o: session.Outcome):
+        if o.kind in ("step", "idle"):
+            self._failures.pop(sid, None)
+            self._deadline.pop(sid, None)
+        if o.kind == "step":
+            self._emit("distill.step", project, session=sid, summary=o.summary,
+                       live=len(s.state["accepted"]), pending=len(s.state["pending"]))
+        elif o.kind == "failed":
+            # retry_cooldown floors at 60 s even for 0 failures: only a real streak cools down.
+            n = self._failures[sid] = self._failures.get(sid, 0) + 1
+            self._deadline[sid] = self._clock() + retry_cooldown(n)
+            self._last_error = o.category
+            self._emit("distill.failed", project, session=sid, category=o.category, summary=o.summary,
+                       failures=n)
+        elif o.kind == "exhausted":
+            self._suspend()
+        elif o.kind == "changed":
+            self._emit("distill.changed", project, session=sid, steps=s.meta.get("steps"))
+        elif o.kind == "blocked":
+            self._emit("distill.blocked", project, session=sid, reason=o.category)
+
+    def _suspend(self):
+        if self.budget.fault:                 # unreadable or unwritable: someone must look
+            self._last_error = "budget"
+            return
+        today = self.budget.today()
+        if self._suspended_on != today:
+            self._suspended_on = today
+            self._emit("distill.budget", None, day=today.isoformat(), limit=self.budget.limit,
+                       remaining=self.budget.remaining(), clock_skew=self.budget.clock_skew)
+
+    def _emit(self, kind: str, project, **detail):
+        try:
+            self.events.emit(kind, project=project, **detail)
+        except Exception as e:
+            logger.warning("distiller event %s not recorded: %s", kind, type(e).__name__)
+
+    # ---- take-up ----
+
+    def _read_baseline(self) -> dict | None:
+        """{project: {transcript key: size}}; None when the file cannot be
+        trusted, which stops all take-up rather than starting over."""
+        try:
+            obj = json.loads((self.root / "baseline.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return None
+        projects = obj.get("projects") if isinstance(obj, dict) and obj.get("schema") == BASELINE_SCHEMA else None
+        if not (isinstance(projects, dict) and all(
+                isinstance(v, dict) and all(type(n) is int for n in v.values()) for v in projects.values())):
+            return None
+        return projects
+
+    def _baseline(self, projects: dict) -> dict:
+        """{project: its baseline} for every enabled project whose baseline is
+        on disk; a project just enabled gets one first. A project dropped from
+        the allowlist loses its baseline, and is baselined again if re-enabled."""
+        base = self._read_baseline()
+        if base is None:
+            self._last_error = "baseline"
+            return {}
+        before = set(base)
+        for name in projects:
+            if name not in base:
+                sizes = self._sizes(projects[name])
+                if sizes is None:
+                    self._last_error = "baseline"
+                else:
+                    base[name] = sizes
+        for name in [n for n in base if n not in projects]:
+            del base[name]
+        if set(base) != before:
+            try:
+                write_atomic(self.root / "baseline.json", json.dumps({"schema": BASELINE_SCHEMA, "projects": base}))
+            except OSError:
+                self._last_error = "baseline"
+                return {n: base[n] for n in before if n in projects}
+        return base
+
+    def _sizes(self, project_path) -> dict | None:
+        """Every transcript in the project's directory with its size, by stat
+        alone; None when the scan fails (retried on the next round)."""
+        want = source.encode(project_path).casefold()
+        try:
+            if not self.projects_dir.is_dir():
+                return None
+            out = {}
+            for d in self.projects_dir.iterdir():
+                if d.name.casefold() == want and d.is_dir():
+                    for p in d.glob("*.jsonl"):
+                        out[_key(p)] = p.stat().st_size
+            return out
+        except OSError:
+            return None
+
+    def _take_up(self, sid: str, project: str, path: Path, sizes: dict):
+        key = _key(path)
+        if key in sizes and not self._grew(path, key, sizes[key]):
+            return
+        try:
+            s = session.create(self.sessions_root, sid, project, path, pin=self.pin)
+        except ValueError:                    # not a session id: not a main-thread transcript of ours
+            return
+        except FileExistsError:
+            s = session.load(self.sessions_root, sid)
+        except OSError:
+            self._last_error = "io"
+            return
+        self._sessions[sid] = s
+        self._scanned.pop(key, None)
+
+    def _grew(self, path: Path, key: str, size: int) -> bool:
+        """Has a complete summary been appended past the baseline? Only the
+        growth is read, and each byte of it once."""
+        try:
+            if path.stat().st_size <= size:
+                return False
+            pairs, end = source.checkpoints(path, self._scanned.get(key) or source.cursor_at(path, size))
+        except source.TranscriptChanged:
+            self._scanned.pop(key, None)
+            return False
+        except OSError:
+            return False
+        self._scanned[key] = end
+        return bool(pairs)
+
+    # ---- status ----
+
+    def _publish(self):
+        counts = dict.fromkeys(session.STATUSES, 0)
+        live = pending = steps = 0
+        today = self.budget.today().isoformat()
+        for s in self._sessions.values():
+            counts[s.status] += 1
+            if s.status == "active" and s.state is not None:
+                live, pending = live + len(s.state["accepted"]), pending + len(s.state["pending"])
+            if s.meta.get("step_date") == today:
+                steps += s.meta.get("steps_on_date", 0)
+        remaining = self.budget.remaining()
+        fault = self.budget.fault
+        snap = {"mode": self.mode, "projects": list(self._projects), "initializing": not self._hydrated,
+                "sessions": counts, "live": live, "pending": pending, "steps_today": steps,
+                "calls_today": None if fault else self.budget.limit - remaining,
+                "budget": {"limit": self.budget.limit, "remaining": remaining,
+                           "suspended": remaining < budget_mod.STEP_CALLS, "fault": fault},
+                "clock_skew": self.budget.clock_skew, "last_pass": self._last_pass,
+                "last_error": self._last_error, "prompt_version": self.pin[0]}
+        with self._snap_lock:
+            self._snapshot = snap
+
+    def _publish_quietly(self):
+        try:
+            self._publish()
+        except Exception as e:
+            logger.warning("distiller status not refreshed: %s", type(e).__name__)
+
+    def status(self) -> dict:
+        with self._snap_lock:
+            snap = copy.deepcopy(self._snapshot)
+        snap["worker_alive"] = self._thread is not None and self._thread.is_alive()
+        return snap

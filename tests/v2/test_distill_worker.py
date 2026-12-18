@@ -1,0 +1,418 @@
+"""The distiller in the daemon, shadow mode: take-up by baseline, the
+allowlist, round-robin with per-session cooldowns, the terminal statuses, the
+budget, and a status snapshot that never carries model text. GPU-free: fake
+calls, injected clocks, synthetic transcripts."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from mainframe.distill import source
+from mainframe.memory.lanes import Lanes
+from mainframe.service import distiller as dmod
+from mainframe.service.distiller import Distiller
+from mainframe.service.events import EventStore
+from v2.test_distill_session import Clock, Model, rec, summary
+
+SIDS = [f"0f8e2c1a-1b2c-4d3e-8f40-5a6b7c8d9e{i:02d}" for i in range(10)]
+PDIR = None
+
+
+@pytest.fixture(autouse=True)
+def _short_projects_dir(projects_dir, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "PDIR", projects_dir)
+
+
+class Mono:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def projects_dir():
+    """A projects directory under a short root: its subdirectory names spell
+    out the long pytest path of the repos, and Windows caps a path at 260."""
+    root = Path(tempfile.mkdtemp(prefix="cp"))
+    yield root / "p"
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def make(tmp_path, cfg, projects=("alpha",), allow=("alpha",), exclude=(), limit=100, model=None,
+         make_projects_dir=True, **kw):
+    cfg["distill"].update(mode="shadow", projects=list(allow), max_calls_per_day=limit)
+    cfg["paths"]["exclude_projects"] = list(exclude)
+    repos = Path(cfg["paths"]["repos_dir"])
+    for p in projects:
+        (repos / p).mkdir(parents=True, exist_ok=True)
+    pdir = PDIR
+    if make_projects_dir:
+        pdir.mkdir(exist_ok=True)
+    env = SimpleNamespace(cfg=cfg, repos=repos, pdir=pdir, events=EventStore(tmp_path / "ev.db"),
+                          mono=Mono(), day=Clock(), model=model or Model())
+    env.d = distiller(env, **kw)
+    return env
+
+
+def distiller(env, **kw):
+    return Distiller(env.cfg, Lanes(env.cfg), env.events, call=env.model, projects_dir=env.pdir,
+                     today=env.day, clock=env.mono, **kw)
+
+
+def write(env, project, sid, texts, pad=0, filler="x"):
+    """A transcript of `project` (its cwd recorded first), one summary per text."""
+    d = env.pdir / source.encode(env.repos / project)
+    d.mkdir(parents=True, exist_ok=True)
+    lines = [rec(type="user", cwd=str(env.repos / project), uuid="c0", message={"content": filler * pad})]
+    lines += [summary(i, t) for i, t in enumerate(texts, 1)]
+    path = d / f"{sid}.jsonl"
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    return path
+
+
+def append(path, *records):
+    with open(path, "ab") as f:
+        f.write(("\n".join(records) + "\n").encode("utf-8"))
+
+
+def texts(tag, n=3):
+    return [f"- {tag} fact number {i}." for i in range(1, n + 1)]
+
+
+def meta(env, sid):
+    return json.loads((Path(env.cfg["paths"]["mainframe_dir"]) / "distill" / "sessions" / sid / "session.json")
+                      .read_text(encoding="utf-8"))
+
+
+def taken(env):
+    root = Path(env.cfg["paths"]["mainframe_dir"]) / "distill" / "sessions"
+    return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
+
+
+def kinds(env, kind):
+    return [e["detail"] for e in env.events.recent(200, kind=kind)][::-1]
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """Every transcript path opened for its records or its cwd."""
+    seen = []
+    checkpoints, cwd_of = source.checkpoints, source.cwd_of
+
+    def spy_checkpoints(path, *a, **kw):
+        seen.append(Path(path).name)
+        return checkpoints(path, *a, **kw)
+
+    def spy_cwd(path):
+        seen.append(Path(path).name)
+        return cwd_of(path)
+    monkeypatch.setattr(source, "checkpoints", spy_checkpoints)
+    monkeypatch.setattr(source, "cwd_of", spy_cwd)
+    return seen
+
+
+# --- take-up --------------------------------------------------------------
+
+def test_an_old_transcript_is_read_only_once_it_grows_with_a_new_summary(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    old = write(env, "alpha", SIDS[0], texts("old"))
+    record_reads = []
+    real = source.checkpoints
+    monkeypatch.setattr(source, "checkpoints", lambda p, *a, **k: record_reads.append(p) or real(p, *a, **k))
+
+    assert env.d.run_round() is False                     # the baseline: nothing taken up
+    base = json.loads((Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json").read_text("utf-8"))
+    assert list(base["projects"]["alpha"].values()) == [old.stat().st_size]
+    os.utime(old, (time.time() + 60, time.time() + 60))   # touched, not grown
+    env.d.run_round()
+    assert record_reads == [] and env.model.attempts == [] and taken(env) == []
+
+    append(old, rec(type="assistant", uuid="a9", message={"content": "more work"}))
+    env.d.run_round()                                     # grown, but no new summary
+    assert taken(env) == [] and env.model.attempts == []
+
+    append(old, summary(4, "- new fact after the baseline."))
+    env.d.run_round()
+    assert taken(env) == [SIDS[0]]
+    # Read from offset 0: the state is cumulative, so its first step is the first summary.
+    assert "old fact number 1" in (Path(meta_dir(env, SIDS[0])) / "summaries" / "summary-01.md").read_text("utf-8")
+    assert meta(env, SIDS[0])["steps"] == 1
+
+
+def meta_dir(env, sid):
+    return Path(env.cfg["paths"]["mainframe_dir"]) / "distill" / "sessions" / sid
+
+
+def test_a_new_transcript_is_taken_up_and_advanced_one_summary_per_round(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[1], texts("new"))
+    for n in (1, 2, 3):
+        assert env.d.run_round() is True
+        assert meta(env, SIDS[1])["steps"] == n
+    assert env.d.run_round() is False
+    steps = kinds(env, "distill.step")
+    assert [s["summary"] for s in steps] == [1, 2, 3] and steps[0]["session"] == SIDS[1]
+
+
+def test_a_failed_baseline_scan_is_retried_never_taken_as_empty(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg, make_projects_dir=False)
+    env.d.run_round()                                     # no projects directory: no baseline at all
+    assert env.d.status()["last_error"] == "baseline"
+    env.pdir.mkdir()
+    old = write(env, "alpha", SIDS[0], texts("old"))
+    real = dmod.write_atomic
+
+    def refuse(path, text):
+        if Path(path).name == "baseline.json":
+            raise OSError("disk full")
+        return real(path, text)
+    monkeypatch.setattr(dmod, "write_atomic", refuse)
+    env.d.run_round()                                     # scanned, but not recorded: still nothing taken
+    monkeypatch.setattr(dmod, "write_atomic", real)
+    env.d.run_round()
+    env.d.run_round()
+    assert taken(env) == [] and env.model.attempts == []
+    base = json.loads((Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json").read_text("utf-8"))
+    assert list(base["projects"]["alpha"].values()) == [old.stat().st_size]
+
+
+def test_only_allowlisted_not_excluded_projects_are_ever_read(tmp_path, cfg, reads):
+    env = make(tmp_path, cfg, projects=("alpha", "beta", "gamma"), allow=("alpha", "gamma", "missing"),
+               exclude=("gam*",))
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("alpha"))
+    write(env, "beta", SIDS[1], texts("beta"))
+    write(env, "gamma", SIDS[2], texts("gamma"))
+    for _ in range(4):
+        env.d.run_round()
+    assert set(reads) == {f"{SIDS[0]}.jsonl"}
+    assert taken(env) == [SIDS[0]] and meta(env, SIDS[0])["steps"] == 3
+    assert env.d.status()["projects"] == ["alpha"]
+
+
+# --- rounds and cooldowns -------------------------------------------------
+
+def test_round_robin_one_summary_per_session_per_round_rotating_start(tmp_path, cfg):
+    env = make(tmp_path, cfg, limit=4)                    # two steps a day
+    env.d.run_round()
+    for i in range(3):
+        write(env, "alpha", SIDS[i], texts(f"s{i}"))
+    per_day = []
+    for _ in range(3):
+        before = [meta(env, s)["steps"] if s in taken(env) else 0 for s in SIDS[:3]]
+        env.d.run_round()
+        env.d.run_round()                                 # exhausted: nothing more today
+        after = [meta(env, s)["steps"] for s in SIDS[:3]]
+        per_day.append([a - b for a, b in zip(after, before)])
+        env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+    assert all(sorted(d) == [0, 1, 1] for d in per_day), per_day
+    assert [meta(env, s)["steps"] for s in SIDS[:3]] == [2, 2, 2]
+
+
+def test_cooldowns_are_per_session(tmp_path, cfg):
+    model = Model(fail=lambda m, p: "exit" if "AAA" in p.rsplit("SUMMARY:", 1)[1] else None)
+    env = make(tmp_path, cfg, model=model)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB", 5))
+    env.d.run_round()
+    assert meta(env, SIDS[1])["steps"] == 1 and meta(env, SIDS[0])["steps"] == 0
+    assert env.d.wake_in() == pytest.approx(120)          # one failure: a 120 s cooldown, under the interval
+    attempts = len(model.attempts)
+
+    env.mono.t += 60
+    env.d.run_round()                                     # A cooling down; B's success does not reset it
+    assert meta(env, SIDS[1])["steps"] == 2 and len(model.attempts) == attempts + 2
+    env.mono.t += 61
+    env.d.run_round()
+    assert meta(env, SIDS[1])["steps"] == 3 and len(model.attempts) == attempts + 2 + 2 + 2
+    assert env.d.wake_in() == pytest.approx(240)          # a second failure doubles A's cooldown
+
+    model.fail = None
+    env.mono.t += 241
+    env.d.run_round()
+    assert meta(env, SIDS[0])["steps"] == 1
+    assert env.d.wake_in() == pytest.approx(30 * 60)
+    failed = kinds(env, "distill.failed")
+    assert [f["category"] for f in failed] == ["call", "call"] and failed[0]["session"] == SIDS[0]
+
+
+# --- terminal statuses ----------------------------------------------------
+
+def test_a_session_under_another_pin_is_frozen_and_kept(tmp_path, cfg):
+    env = make(tmp_path, cfg, pin=("v0", "0" * 64))
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("pinned"))
+    env.d.run_round()
+    assert meta(env, SIDS[0])["steps"] == 1
+    env.d = distiller(env)                                # the running code differs
+    attempts = len(env.model.attempts)
+    env.d.run_round()
+    env.d.run_round()
+    assert meta(env, SIDS[0])["status"] == "frozen" and meta(env, SIDS[0])["steps"] == 1
+    assert len(env.model.attempts) == attempts
+    assert env.d.status()["sessions"]["frozen"] == 1
+
+
+def test_consumed_bytes_changed_is_changed_and_another_head_is_blocked(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    a = write(env, "alpha", SIDS[0], texts("AAA"), pad=5000)
+    b = write(env, "alpha", SIDS[1], texts("BBB"), pad=5000)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("rewritten"), pad=5000)            # same head, consumed bytes differ
+    write(env, "alpha", SIDS[1], texts("BBB"), pad=5000, filler="y")      # another file under the same name
+    env.d.run_round()
+    assert meta(env, SIDS[0])["status"] == "changed" and meta(env, SIDS[0])["steps"] == 1
+    assert meta(env, SIDS[1])["status"] == "blocked" and meta(env, SIDS[1])["reason"] == "transcript identity differs"
+    assert [e["session"] for e in kinds(env, "distill.changed")] == [SIDS[0]]
+    assert [(e["session"], e["reason"]) for e in kinds(env, "distill.blocked")] == \
+        [(SIDS[1], "transcript identity differs")]
+    s = env.d.status()["sessions"]
+    assert (s["changed"], s["blocked"], s["active"]) == (1, 1, 0)
+    assert a.exists() and b.exists()
+
+
+def test_a_corrupted_record_is_blocked_and_the_others_continue(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    env.d.run_round()
+    (meta_dir(env, SIDS[0]) / "session.json").write_text("{not json", encoding="utf-8")
+    env.d = distiller(env)
+    env.d.run_round()
+    assert meta(env, SIDS[1])["steps"] == 2
+    assert (meta_dir(env, SIDS[0]) / "session.json").read_text(encoding="utf-8") == "{not json"
+    assert env.d.status()["sessions"]["blocked"] == 1
+    assert [e["session"] for e in kinds(env, "distill.blocked")] == [SIDS[0]]
+
+
+# --- budget ---------------------------------------------------------------
+
+def test_budget_exhaustion_suspends_and_resumes_the_next_day(tmp_path, cfg):
+    env = make(tmp_path, cfg, limit=4)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    env.d.run_round()
+    attempts = len(env.model.attempts)
+    for _ in range(3):
+        assert env.d.run_round() is False
+    assert len(env.model.attempts) == attempts == 4 and meta(env, SIDS[0])["steps"] == 2
+    st = env.d.status()
+    assert st["budget"]["suspended"] is True and st["calls_today"] == 4 and st["last_error"] == ""
+    assert len(kinds(env, "distill.budget")) == 1 and not kinds(env, "distill.failed")
+    assert env.d.wake_in() == pytest.approx(30 * 60)
+
+    env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+    assert env.d.run_round() is True
+    assert meta(env, SIDS[0])["steps"] == 3
+    st = env.d.status()
+    assert st["budget"]["suspended"] is False and st["steps_today"] == 1 and st["calls_today"] == 2
+
+
+# --- events and status ----------------------------------------------------
+
+def test_no_model_text_reaches_events_or_status(tmp_path, cfg):
+    class Leaky(Model):
+        def __call__(self, model, prompt, **kw):
+            self.attempts.append(model)
+            return {"ok": True, "text": "SECRET-MODEL-TEXT is not json", "cost_usd": 0.0, "error": ""}
+    env = make(tmp_path, cfg, model=Leaky())
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    st = env.d.status()
+    assert st["last_error"] == "bad_reply"
+    assert [e["category"] for e in kinds(env, "distill.failed")] == ["bad_reply"]
+    assert "SECRET" not in json.dumps(env.events.recent(200)) and "SECRET" not in json.dumps(st)
+
+
+def test_a_raising_call_is_reported_by_category_and_the_worker_lives(tmp_path, cfg):
+    def boom(model, prompt, **kw):
+        raise RuntimeError("SECRET-MODEL-TEXT in an exception")
+    env = make(tmp_path, cfg, model=boom)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.start()
+    try:
+        deadline = time.monotonic() + 10
+        while env.d.status()["last_error"] != "internal" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        st = env.d.status()
+        assert st["last_error"] == "internal" and st["worker_alive"] is True
+        assert "SECRET" not in json.dumps(env.events.recent(200)) and "SECRET" not in json.dumps(st)
+    finally:
+        assert env.d.stop(timeout=10)
+
+
+def test_an_event_failure_never_reruns_a_step(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+
+    def down(*a, **kw):
+        raise OSError("events.db locked")
+    monkeypatch.setattr(env.events, "emit", down)
+    assert env.d.run_round() is True
+    assert env.d.run_round() is False
+    assert meta(env, SIDS[0])["steps"] == 1 and len(env.model.attempts) == 2
+
+
+def test_status_is_initializing_until_hydrated_and_a_copy(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    st = env.d.status()
+    assert st["initializing"] is True and st["worker_alive"] is False and st["mode"] == "shadow"
+    env.d.run_round()
+    st = env.d.status()
+    assert st["initializing"] is False
+    st["sessions"]["active"] = -1
+    assert env.d.status()["sessions"]["active"] == 0
+    assert set(st) >= {"mode", "projects", "initializing", "sessions", "live", "pending", "steps_today",
+                       "calls_today", "budget", "clock_skew", "last_pass", "last_error", "worker_alive",
+                       "prompt_version"}
+
+
+def test_status_snapshots_are_consistent_under_concurrent_reads(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    for i in range(3):
+        write(env, "alpha", SIDS[i], texts(f"s{i}", 5))
+    seen, problems, done = [], [], threading.Event()
+
+    def reader():
+        last = -1
+        while not done.is_set():
+            st = env.d.status()
+            if sum(st["sessions"].values()) not in (0, 3) or st["steps_today"] < last:
+                problems.append(st)
+            last = st["steps_today"]
+            st["sessions"].clear()                        # a caller's copy: never the worker's
+            seen.append(last)
+            time.sleep(0.001)                             # a busy loop would starve the worker of the GIL
+    readers = [threading.Thread(target=reader) for _ in range(4)]
+    for t in readers:
+        t.start()
+    env.d.start()
+    try:
+        deadline = time.monotonic() + 20
+        while env.d.status()["steps_today"] < 15 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        done.set()
+        for t in readers:
+            t.join(10)
+        assert env.d.stop(timeout=10)
+    assert env.d.status()["steps_today"] == 15 and not problems and seen
+    assert env.d.status()["worker_alive"] is False

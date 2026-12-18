@@ -120,8 +120,20 @@ class Lanes:
     def in_scope(self, project_name: str) -> bool:
         included = not self.include_projects or any(
             fnmatchcase(project_name, g) for g in self.include_projects)
-        excluded = any(fnmatchcase(project_name, g) for g in self.exclude_projects)
-        return included and not excluded
+        return included and not self.excluded(project_name)
+
+    def excluded(self, project_name: str) -> bool:
+        return any(fnmatchcase(project_name, g) for g in self.exclude_projects)
+
+    def project_dir(self, name: str):
+        """The project's own directory under repos_dir, or None: a junction or
+        symlink is not followed, as the enumerators do not follow it."""
+        d = self.repos_dir / name
+        if name.startswith(".") or not d.is_dir():
+            return None
+        if os.path.normcase(os.path.realpath(d)) != os.path.normcase(os.path.join(self._repos_real, name)):
+            return None
+        return d
 
     # ---- knowledge ----
 

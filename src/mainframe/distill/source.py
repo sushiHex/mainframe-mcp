@@ -125,6 +125,20 @@ def _text(rec: dict) -> str:
     return content if isinstance(content, str) else ""
 
 
+def cursor_at(path, offset: int) -> Cursor:
+    """A cursor that has consumed everything before the first record boundary
+    at or after `offset`: a record cut by the offset counts as consumed."""
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        offset = min(offset, size)
+        if offset:
+            f.seek(offset - 1)
+            if f.read(1) != b"\n":
+                f.readline()
+                offset = f.tell()
+        return Cursor(offset, *_edges(f, offset))
+
+
 def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Cursor]:
     """Main-thread summaries after `cursor`, none it has already seen, and the
     cursor after them. Raises TranscriptChanged if the bytes the cursor

@@ -307,6 +307,31 @@ def _commit(s: Session, n: int, summary: source.Summary, text: str, state: dict,
     _tidy(s)
 
 
+def bind(s: Session, project: str, transcript) -> Outcome | None:
+    """None when `transcript` of `project` is the one this record took up;
+    otherwise the record is marked blocked and kept. The first bytes are the
+    transcript's identity: other first bytes are another file under the same
+    name, while a change past them is `changed` (apply_next)."""
+    if s.blocked or s.meta["status"] != "active":
+        return None
+    why = ""
+    if s.meta["project"] != project:
+        why = "bound to another project"
+    elif s.meta["transcript"] != source._path(transcript):
+        why = "bound to another transcript"
+    else:
+        ident = s.meta["identity"]
+        window = min(ident["size_at_takeup"], source._EDGE)
+        try:
+            with open(transcript, "rb") as f:
+                same = f.seek(0, 2) >= window and source._fingerprint(f, 0, window) == ident["head"]
+        except OSError:
+            return Outcome("failed", "unreadable")
+        if not same:
+            why = "transcript identity differs"
+    return _mark(s, "blocked", why) if why else None
+
+
 def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_model: str = "sonnet",
                pin: tuple[str, str] | None = None) -> Outcome:
     """Apply the next summary of the session's transcript, if any, and commit
