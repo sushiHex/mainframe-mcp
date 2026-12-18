@@ -96,6 +96,7 @@ class Distiller:
         # (a child's tree could not be confirmed gone, and another must never
         # run beside it).
         self._halted = ""
+        self._unresolved = False                         # a project lookup failed this round
         self._ledger_path = self.root / "attempts.jsonl"
         self._ledger = {"fault": "", "repaired": 0, "lost": 0, "mismatch": False}
         self._snap_lock = threading.Lock()
@@ -156,7 +157,8 @@ class Distiller:
         projects = self._resolve()
         self._projects = sorted(projects)
         sizes = self._baseline(projects)
-        found = source.transcripts(self.projects_dir, {n: projects[n] for n in sizes}) if sizes else {}
+        ready = {n: projects[n] for n in sizes if n in projects}     # a kept baseline's project may be unresolved
+        found = source.transcripts(self.projects_dir, ready) if ready else {}
         live = self._unambiguous(found)
         now = self._clock()
         for sid, (name, p) in live.items():
@@ -230,10 +232,18 @@ class Distiller:
         not excluded. The exclusion is applied to the name the filesystem
         resolves, by its case rules: on Windows `secretrepo` opens
         `SecretRepo`, which `exclude_projects: ["SecretRepo"]` keeps out. A
-        name that resolves to no project is refused and never read."""
+        name that resolves to no project is refused and never read. One that
+        could not be looked up this round is left out of it, and marks the
+        round `unresolved`: no baseline is dropped on its account."""
         projects = {}
+        self._unresolved = False
         for name in self.allow:
-            found = self.lanes.project(name)
+            try:
+                found = self.lanes.project(name)
+            except OSError:
+                self._unresolved = True
+                self._last_error = "projects"
+                continue
             if found is None:
                 if name not in self._refused:
                     self._refused.add(name)
@@ -256,13 +266,15 @@ class Distiller:
                 by_id.setdefault(p.stem, []).append((name, p))
         live = {}
         for sid, places in by_id.items():
-            if len(places) == 1:
+            s = self._sessions.get(sid)
+            # A valid record's binding wins, even while its own transcript is
+            # absent: a lone copy of its id elsewhere is never bound to it.
+            bound = [(n, p) for n, p in places if s is not None and s.meta.get("project") == n
+                     and s.meta.get("transcript") == source._path(p)]
+            if len(places) == 1 and (bound or s is None or s.blocked):
                 live[sid] = places[0]
                 self._ambiguous.discard(sid)
                 continue
-            s = self._sessions.get(sid)
-            bound = [(n, p) for n, p in places if s is not None and s.meta.get("project") == n
-                     and s.meta.get("transcript") == source._path(p)]
             if bound:
                 live[sid] = bound[0]
             if sid not in self._ambiguous:
@@ -436,8 +448,9 @@ class Distiller:
                     self._last_error = "baseline"
                 else:
                     base[name] = sizes
-        for name in [n for n in base if n not in projects]:
-            del base[name]
+        if not self._unresolved:          # a lookup that failed is not a project dropped
+            for name in [n for n in base if n not in projects]:
+                del base[name]
         if set(base) != before:
             try:
                 write_atomic(self.root / "baseline.json", json.dumps({"schema": BASELINE_SCHEMA, "projects": base}))

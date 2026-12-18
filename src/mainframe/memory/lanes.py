@@ -134,13 +134,10 @@ class Lanes:
         as `SecretRepo`, so the name is matched against the enumeration by the
         filesystem's case rules, and the caller gets the enumerated identity to
         apply exclusions to. A junction or symlink is not followed, as the
-        enumerators do not follow it."""
+        enumerators do not follow it. A repos_dir that cannot be listed
+        raises OSError: "could not look" is never "absent"."""
         want = os.path.normcase(name)
-        try:
-            entries = sorted(self.repos_dir.iterdir())
-        except OSError:
-            return None
-        for d in entries:
+        for d in sorted(self.repos_dir.iterdir()):
             if os.path.normcase(d.name) != want or d.name.startswith(".") or not d.is_dir():
                 continue
             if os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.join(self._repos_real, d.name)):

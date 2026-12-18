@@ -959,3 +959,41 @@ def test_a_lost_outcome_line_is_a_fault_in_the_status(tmp_path, cfg, monkeypatch
     env.d.run_round()
     st = env.d.status()
     assert refused and st["attempts"]["lost"] == 1 and st["last_error"] == "attempts"
+
+
+def test_a_failed_project_enumeration_keeps_the_baseline(tmp_path, cfg):
+    """`absent` and `could not list` differ: a failure must not drop the
+    baseline, or a transcript created meanwhile is baselined as old."""
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    repos = env.d.lanes.repos_dir
+
+    class Unlistable(type(repos)):
+        def iterdir(self):
+            raise OSError(5, "injected")
+    env.d.lanes.repos_dir = Unlistable(repos)
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    base = json.loads((distill_dir(env) / "baseline.json").read_text("utf-8"))
+    assert "alpha" in base["projects"] and env.model.attempts == []
+    env.d.lanes.repos_dir = repos
+    assert env.d.run_round() is True and meta(env, SIDS[0])["steps"] == 1
+
+
+def test_a_lone_copy_of_a_bound_id_elsewhere_is_ambiguous_and_blocks_nothing(tmp_path, cfg):
+    env = make(tmp_path, cfg, projects=("alpha", "beta"), allow=("alpha", "beta"))
+    env.d.run_round()
+    a = write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    away = a.with_name("moved-away.txt")
+    a.rename(away)                                        # its own transcript absent for a while
+    write(env, "beta", SIDS[0], texts("BBB"))
+    env.d.run_round()
+    env.d.run_round()
+    m = meta(env, SIDS[0])
+    assert (m["status"], m["project"], m["steps"]) == ("active", "alpha", 1)
+    assert [e["session"] for e in kinds(env, "distill.ambiguous")] == [SIDS[0]]
+    assert not any("BBB" in p for p in env.model.prompts)
+    away.rename(a)
+    env.d.run_round()
+    assert meta(env, SIDS[0])["steps"] == 2
