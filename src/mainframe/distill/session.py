@@ -74,8 +74,8 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None,
             try:
                 loop.parse(r["text"], loop.OPS[which])
                 error = ""
-            except loop.BadReply as e:
-                error, category = str(e), "bad_reply"
+            except loop.BadReply:            # a category: the reply itself is kept only in calls.jsonl
+                error, category = "bad_reply", "bad_reply"
         if attempts is not None:
             try:
                 attempts({"pass": which, "model": model, "attempt": attempt,

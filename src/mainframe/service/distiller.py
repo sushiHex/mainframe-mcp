@@ -255,8 +255,8 @@ class Distiller:
             self.budget.create()
         for sid in ids:
             s = self._sessions[sid] = session.load(self.sessions_root, sid)
-            if s.blocked:
-                self._emit("distill.blocked", s.meta.get("project"), session=sid, reason=s.blocked)
+            if s.blocked:            # its own values failed validation: only the directory's name is reported
+                self._emit("distill.blocked", None, session=sid, reason=s.blocked)
         self._hydrated = True
         self._publish()
 

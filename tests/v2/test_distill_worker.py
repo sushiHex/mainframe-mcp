@@ -514,6 +514,21 @@ def test_a_corrupted_record_is_blocked_and_the_others_continue(tmp_path, cfg):
     assert [e["session"] for e in kinds(env, "distill.blocked")] == [SIDS[0]]
 
 
+def test_a_corrupt_records_own_values_never_reach_an_event(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    m = meta(env, SIDS[0])
+    m.update(schema=99, project="SECRET-PROJECT-TEXT from a damaged file")
+    (meta_dir(env, SIDS[0]) / "session.json").write_text(json.dumps(m), encoding="utf-8")
+    env.d = distiller(env)
+    env.d.run_round()
+    events = env.events.recent(200, kind="distill.blocked")
+    assert [e["detail"]["session"] for e in events] == [SIDS[0]]
+    assert "SECRET" not in json.dumps(events)
+
+
 def test_a_blocked_records_values_never_break_the_status(tmp_path, cfg):
     env = make(tmp_path, cfg)
     env.d.run_round()

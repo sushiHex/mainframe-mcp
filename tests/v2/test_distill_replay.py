@@ -129,6 +129,23 @@ def test_a_garbled_reply_is_a_failed_call_retried_once_then_the_run_stops(tmp_pa
     assert [c["ok"] for c in calls] == [True, False, False] and calls[1]["reply"] == '{"retire": ['
 
 
+def test_a_garbled_replys_text_is_kept_in_calls_only_never_printed(tmp_path, capsys):
+    """Errors carry categories: a malformed reply can quote session text."""
+    t = transcript(tmp_path / "s.jsonl", TEXTS)
+
+    def garbled(m, prompt, **kw):
+        return {"ok": True, "text": "SECRET-REPLY-TEXT is not json", "cost_usd": 0.0, "error": ""}
+    out = tmp_path / "out"
+    lines = []
+    result = replay.replay([t], out, call=garbled, echo=lines.append)
+    run = result["s"]["runs"][0]
+    assert run["error"] == "summary 1 extract: bad_reply"
+    assert "SECRET" not in json.dumps(result) and "SECRET" not in "".join(lines)
+    calls = [json.loads(x) for x in (out / "s" / "run-1" / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [c["reply"] for c in calls] == ["SECRET-REPLY-TEXT is not json"] * 2
+    assert all("SECRET" not in c["error"] for c in calls)
+
+
 def test_a_reply_that_turns_good_on_the_retry_completes_the_summary(tmp_path):
     t = transcript(tmp_path / "s.jsonl", TEXTS[:1])
     model = Model()
