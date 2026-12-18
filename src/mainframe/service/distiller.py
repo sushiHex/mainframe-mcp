@@ -25,6 +25,7 @@ import copy
 import json
 import logging
 import math
+import os
 import threading
 import time
 from datetime import datetime
@@ -39,6 +40,7 @@ from mainframe.service.scheduler import retry_cooldown
 logger = logging.getLogger(__name__)
 BASELINE_SCHEMA = 1
 MIN_WAKE_SECONDS = 1.0
+MAX_WAKE_SECONDS = 24 * 3600.0      # the config's bound; Event.wait past threading.TIMEOUT_MAX raises
 
 
 def _key(path) -> str:
@@ -67,7 +69,6 @@ class Distiller:
         self._failures: dict[str, int] = {}
         self._deadline: dict[str, float] = {}
         self._scanned: dict[str, source.Cursor] = {}     # how far a baselined transcript's growth was read
-        self._turn = 0
         self._projects: list[str] = []
         self._refused: set[str] = set()                  # allowlist names already logged as no project
         self._ambiguous: set[str] = set()                # session ids already reported as found twice
@@ -88,8 +89,9 @@ class Distiller:
             logger.warning("distiller not started: %s is inside a Git checkout", self.root)
             self._publish_quietly()
             return
-        self._thread = threading.Thread(target=self._run, name="distiller", daemon=True)
-        self._thread.start()
+        t = threading.Thread(target=self._run, name="distiller", daemon=True)
+        t.start()
+        self._thread = t            # only a started thread: stop() and release() join it
 
     def stop(self, timeout=None) -> bool:
         """Ask the worker to stop, cancelling its call; True once it is gone."""
@@ -120,7 +122,7 @@ class Distiller:
         """min(interval, the earliest cooldown still ahead)."""
         now = self._clock()
         ahead = [d - now for d in self._deadline.values() if d > now]
-        return max(MIN_WAKE_SECONDS, min([self.interval, *ahead]))
+        return max(MIN_WAKE_SECONDS, min([self.interval, MAX_WAKE_SECONDS, *ahead]))
 
     # ---- one round ----
 
@@ -147,23 +149,41 @@ class Distiller:
         # classified (frozen, changed, blocked need no call), and apply_next
         # refuses the step itself before any call.
         if order:
-            k = self._turn % len(order)
-            order, self._turn = order[k:] + order[:k], self._turn + 1
+            order = self._rotate(order)
         for sid in order:
             if self._stopping.is_set():
                 break
             name, path = live[sid]
             s = self._sessions[sid]
-            o = session.bind(s, name, path, projects[name]) or \
-                session.apply_next(s, self._ask, self.budget, pin=self.pin)
-            self._publish()
+            try:
+                o = session.bind(s, name, path, projects[name]) or \
+                    session.apply_next(s, self._ask, self.budget, pin=self.pin)
+            except Exception as e:            # a defect: this session's failure, never the round's
+                logger.warning("distiller session failed: %s", type(e).__name__)
+                o = session.Outcome("failed", "internal")
             self._note(sid, name, s, o)                   # after the commit: an event never re-runs a step
+            self._publish()                               # after the note: its error shows at once
             worked |= o.kind == "step"
             if o.kind == "cancelled":
                 break
         self._last_pass = datetime.now().isoformat(timespec="seconds")
         self._publish()
         return worked
+
+    def _rotate(self, order: list[str]) -> list[str]:
+        """`order` starting one session past the last round's start. The start
+        is kept on disk: a daemon restarted daily would otherwise start from
+        the same session every day and starve the last ones of the budget."""
+        try:
+            last = json.loads((self.root / "rotation.json").read_text(encoding="utf-8")).get("start")
+        except (OSError, ValueError, AttributeError):
+            last = None                       # fairness only: no file, or an unreadable one, starts over
+        k = next((i for i, sid in enumerate(order) if isinstance(last, str) and sid > last), 0)
+        try:
+            write_atomic(self.root / "rotation.json", json.dumps({"start": order[k]}))
+        except OSError as e:
+            logger.warning("distiller rotation not saved: %s", type(e).__name__)
+        return order[k:] + order[:k]
 
     def _resolve(self) -> dict:
         """{enumerated name: directory} of the allowlisted projects that are
@@ -320,8 +340,14 @@ class Distiller:
             out = {}
             for d in self.projects_dir.iterdir():
                 if d.name.casefold() == want and d.is_dir():
-                    for p in d.glob("*.jsonl"):
-                        out[_key(p)] = p.stat().st_size
+                    # os.scandir, not Path.glob: glob swallows a directory it
+                    # cannot list, and an empty baseline makes every old
+                    # transcript look new. A project with no directory yet
+                    # has no transcripts; one that cannot be listed is retried.
+                    with os.scandir(d) as entries:
+                        for e in entries:
+                            if os.path.normcase(e.name).endswith(".jsonl") and e.is_file():
+                                out[_key(Path(e.path))] = e.stat().st_size
             return out
         except OSError:
             return None
@@ -356,7 +382,10 @@ class Distiller:
             return False
         except OSError:
             return False
-        self._scanned[key] = end
+        # Advanced only past growth with no summary: a summary found here
+        # stays the trigger until the take-up it starts has succeeded.
+        if not pairs:
+            self._scanned[key] = end
         return bool(pairs)
 
     # ---- status ----

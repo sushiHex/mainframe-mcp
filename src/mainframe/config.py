@@ -140,6 +140,8 @@ def _validate_distill(config: dict) -> None:
     for key, low in (("interval_minutes", 1), ("max_calls_per_day", MIN_CALLS_PER_DAY)):
         if type(d.get(key)) is not int or d[key] < low:      # bool is not an int here
             raise ConfigError(f"distill.{key} must be a whole number >= {low}: {d.get(key)!r}")
+    if d["interval_minutes"] > 1440:            # a day; a wait past threading.TIMEOUT_MAX kills the worker
+        raise ConfigError(f"distill.interval_minutes must be at most 1440: {d['interval_minutes']!r}")
 
 
 def _reset_reranker_revision_for_model_change(current: dict, override: dict) -> None:

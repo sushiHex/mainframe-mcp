@@ -186,6 +186,47 @@ def test_a_failed_baseline_scan_is_retried_never_taken_as_empty(tmp_path, cfg, m
     assert list(base["projects"]["alpha"].values()) == [old.stat().st_size]
 
 
+def test_an_unlistable_project_directory_is_retried_never_an_empty_baseline(tmp_path, cfg, monkeypatch):
+    """Path.glob swallows a failed directory scan: an empty baseline would
+    make every old transcript look new."""
+    env = make(tmp_path, cfg)
+    old = write(env, "alpha", SIDS[0], texts("old"))
+    locked = os.path.normcase(str(old.parent))
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == locked:
+            raise PermissionError(13, "access denied", os.fspath(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    env.d.run_round()
+    assert env.d.status()["last_error"] == "baseline"
+    assert not (Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json").exists() or \
+        "alpha" not in json.loads((Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json")
+                                  .read_text("utf-8"))["projects"]
+    monkeypatch.setattr(os, "scandir", real)
+    env.d.run_round()
+    env.d.run_round()
+    assert taken(env) == [] and env.model.attempts == []
+
+
+def test_a_failed_take_up_is_retried_on_the_next_round(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    old = write(env, "alpha", SIDS[0], texts("old"))
+    env.d.run_round()
+    append(old, summary(4, "- new fact after the baseline."))
+    real = dmod.session.create
+
+    def full(*a, **kw):
+        raise OSError(28, "no space")
+    monkeypatch.setattr(dmod.session, "create", full)
+    env.d.run_round()
+    assert taken(env) == []
+    monkeypatch.setattr(dmod.session, "create", real)
+    env.d.run_round()
+    assert taken(env) == [SIDS[0]]
+
+
 def test_only_allowlisted_not_excluded_projects_are_ever_read(tmp_path, cfg, reads):
     env = make(tmp_path, cfg, projects=("alpha", "beta", "gamma"), allow=("alpha", "gamma", "missing"),
                exclude=("gam*",))
@@ -327,6 +368,70 @@ def test_round_robin_one_summary_per_session_per_round_rotating_start(tmp_path, 
         env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
     assert all(sorted(d) == [0, 1, 1] for d in per_day), per_day
     assert [meta(env, s)["steps"] for s in SIDS[:3]] == [2, 2, 2]
+
+
+def test_the_rotation_survives_a_restart(tmp_path, cfg):
+    """A daemon restarted every day must not serve the same sessions first."""
+    env = make(tmp_path, cfg, limit=4)                    # two steps a day
+    env.d.run_round()
+    for i in range(3):
+        write(env, "alpha", SIDS[i], texts(f"s{i}"))
+    for _ in range(3):
+        env.d = distiller(env)                            # restarted
+        env.d.run_round()
+        env.d.run_round()
+        env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+    assert [meta(env, s)["steps"] for s in SIDS[:3]] == [2, 2, 2]
+
+
+def test_one_sessions_unexpected_error_fails_only_that_session(tmp_path, cfg):
+    def model(m, prompt, **kw):
+        if "AAA" in prompt.rsplit("SUMMARY:", 1)[1]:
+            raise RuntimeError("a defect")
+        return Model()(m, prompt)
+    env = make(tmp_path, cfg, model=model)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    assert env.d.run_round() is True                      # A raised first; B still advanced
+    assert meta(env, SIDS[1])["steps"] == 1 and meta(env, SIDS[0])["steps"] == 0
+    assert env.d.wake_in() == pytest.approx(120)          # A cools down on its own streak
+    failed = kinds(env, "distill.failed")
+    assert [(f["session"], f["category"]) for f in failed] == [(SIDS[0], "internal")]
+    assert env.d.status()["last_error"] == "internal"
+
+
+def test_a_failure_shows_in_the_status_while_the_round_goes_on(tmp_path, cfg):
+    seen = []
+
+    def model(m, prompt, **kw):
+        if "AAA" in prompt.rsplit("SUMMARY:", 1)[1]:
+            return {"ok": False, "text": "", "cost_usd": 0.0, "error": "exit"}
+        seen.append(env.d.status()["last_error"])
+        return Model()(m, prompt)
+    env = make(tmp_path, cfg, model=model)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    env.d.run_round()
+    assert seen and set(seen) == {"call"}
+
+
+def test_a_worker_that_cannot_start_leaves_nothing_to_join(tmp_path, cfg, monkeypatch):
+    class Unstartable(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(dmod.threading, "Thread", Unstartable)
+    env = make(tmp_path, cfg)
+    with pytest.raises(RuntimeError):
+        env.d.start()
+    assert env.d.stop(timeout=0) is True and env.d.status()["worker_alive"] is False
+
+
+def test_a_wait_never_exceeds_what_threading_accepts(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.interval = 60.0 * 10 ** 9                      # past the config's bound
+    assert env.d.wake_in() <= min(threading.TIMEOUT_MAX, dmod.MAX_WAKE_SECONDS)
 
 
 def test_cooldowns_are_per_session(tmp_path, cfg):

@@ -318,6 +318,8 @@ def test_distill_defaults_off_and_accepts_shadow(tmp_path):
     ({"interval_minutes": 0}, "distill.interval_minutes"),
     ({"interval_minutes": True}, "distill.interval_minutes"),
     ({"interval_minutes": 30.0}, "distill.interval_minutes"),
+    ({"interval_minutes": 1441}, "distill.interval_minutes"),          # a day at most
+    ({"interval_minutes": 10 ** 9}, "distill.interval_minutes"),
     ({"max_calls_per_day": 3}, "distill.max_calls_per_day"),
     ({"max_calls_per_day": "60"}, "distill.max_calls_per_day"),
     ({"max_calls_per_day": False}, "distill.max_calls_per_day"),
