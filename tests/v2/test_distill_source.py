@@ -48,6 +48,17 @@ def test_a_partial_last_record_is_left_for_the_next_pass(tmp_path):
     assert [s.uuid for s in again] == ["u2"] and end.offset == p.stat().st_size
 
 
+def test_cursor_at_starts_at_the_next_record_boundary(tmp_path):
+    p = write(tmp_path / "s.jsonl", [rec(type="user", uuid="x0"), summary("u1", "first"), summary("u2", "second")])
+    lines = p.read_bytes().split(b"\n")
+    first = len(lines[0]) + 1
+    assert source.cursor_at(p, first).offset == first                     # on a boundary: kept
+    mid = source.cursor_at(p, first + 3)                                   # inside u1's record: past it
+    assert mid.offset == first + len(lines[1]) + 1
+    assert [s.uuid for s in source.read_summaries(p, mid)[0]] == ["u2"]
+    assert source.cursor_at(p, 0).offset == 0 and source.cursor_at(p, 10 ** 9).offset == p.stat().st_size
+
+
 def test_a_shrunk_transcript_is_reported_never_read_as_empty(tmp_path):
     p = write(tmp_path / "s.jsonl", [summary("u1", "first"), summary("u2", "second")])
     _, cursor = source.read_summaries(p)
@@ -75,6 +86,51 @@ def test_a_replaced_transcript_is_reported_even_when_it_is_longer(tmp_path):
     write(p, [head, summary("u2", "other"), summary("u3", "another session, longer")])
     with pytest.raises(source.TranscriptChanged):
         source.read_summaries(p, cursor)
+
+
+def test_each_summary_carries_the_cursor_just_past_its_record(tmp_path):
+    """A checkpoint resumes exactly as if the read had stopped there: the next
+    read yields what follows, and nothing before it."""
+    p = write(tmp_path / "s.jsonl", [rec(type="user", uuid="x0", message={"content": "hi"}),
+                                     summary("u1", "first"), rec(type="assistant", uuid="x1"),
+                                     summary("u2", "second"), rec(type="assistant", uuid="x2")],
+              tail=summary("u3", "third")[:20])
+    start = source.Cursor(seen=frozenset({"old"}))
+    pairs, final = source.checkpoints(p, start)
+    assert [s.uuid for s, _ in pairs] == ["u1", "u2"]
+    data = p.read_bytes()
+    for (s, c), end in zip(pairs, (summary("u1", "first"), summary("u2", "second"))):
+        assert c.offset == data.index(end.encode("utf-8")) + len(end) + 1
+    first, second = pairs[0][1], pairs[1][1]
+    assert first.seen == {"old", "u1"} and second.seen == {"old", "u1", "u2"}
+    with open(p, "rb") as f:
+        assert (first.head, first.tail) == source._edges(f, first.offset)
+    assert [s.uuid for s in source.read_summaries(p, first)[0]] == ["u2"]
+    assert source.read_summaries(p, second)[0] == []
+    assert final.offset == len(data) - 20 and final.seen == second.seen     # trailing records still consumed
+    assert source.read_summaries(p, start) == ([s for s, _ in pairs], final)
+
+
+def test_a_checkpoint_fingerprints_the_bytes_it_consumed(tmp_path, monkeypatch):
+    """An in-place rewrite just after the read must not bind the old text to
+    the new bytes' fingerprint: the next read reports the change."""
+    p = write(tmp_path / "s.jsonl", [summary("u1", "the original text")])
+    rewritten = []
+
+    def rewrite():
+        if not rewritten:
+            rewritten.append(True)
+            with open(p, "r+b") as f:                     # same length, another text
+                f.write(p.read_bytes().replace(b"original", b"replaced"))
+    real = source._edges
+    monkeypatch.setattr(source, "_edges", lambda f, off: (rewrite(), real(f, off))[1])
+    pairs, final = source.checkpoints(p)
+    rewrite()
+    monkeypatch.undo()
+    assert pairs[0][0].text == "the original text"
+    for cursor in (pairs[0][1], final):
+        with pytest.raises(source.TranscriptChanged):
+            source.checkpoints(p, cursor)
 
 
 def test_malformed_and_unrelated_lines_are_skipped(tmp_path):
@@ -188,3 +244,18 @@ def test_a_linked_project_directory_is_not_followed(tmp_path):
     except OSError as e:
         pytest.skip(f"cannot create a link here: {e}")
     assert source.transcripts(projects, {"a": "C:/repos/a"}) == {"a": []}
+
+
+DEEP = "[" * 100000 + "]" * 100000           # past the parser's depth: RecursionError, not ValueError
+
+
+def test_a_record_nested_past_the_parsers_depth_is_skipped_like_any_unparsable_one(tmp_path):
+    p = write(tmp_path / "s.jsonl", [
+        '{"cwd": "C:/deep", "x": ' + DEEP + '}',
+        rec(type="user", cwd="C:/work/alpha", uuid="c0"),
+        '{"isCompactSummary": true, "uuid": "d1", "x": ' + DEEP + '}',
+        summary("u1", "first"),
+    ])
+    assert source.cwd_of(p) == "C:/work/alpha"
+    found, cursor = source.read_summaries(p)
+    assert [s.uuid for s in found] == ["u1"] and cursor.offset == p.stat().st_size

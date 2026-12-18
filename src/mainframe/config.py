@@ -71,7 +71,15 @@ DEFAULTS = {
     "capture": {"exclude_projects": [], "min_prompts": 2, "daily_cap": 20,
                 "max_transcript_bytes": 8 * 1024 * 1024},
     "contextual": {"enabled": False, "model": "claude-haiku-4-5"},
+    # The compaction distiller. `shadow` distils the allowlisted projects'
+    # compaction summaries and publishes nothing.
+    "distill": {"mode": "off", "projects": [], "interval_minutes": 30, "max_calls_per_day": 60},
 }
+
+DISTILL_MODES = ("off", "shadow")
+# A repository's own directory name: no separator, drive, glob or leading or
+# trailing dot (Windows drops a trailing one, so `alpha.` would be `alpha`).
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
 
 # Keys whose reader is gone (the consolidation `memory.*` block, #82) but which
 # a live config may still set: accepted, ignored, and named once in the log.
@@ -111,6 +119,29 @@ def _validate_drop_headings(chunker: dict) -> None:
         except re.error as e:
             raise ConfigError(
                 f"chunker.drop_headings pattern {pattern!r} does not compile: {e}") from e
+
+
+def _validate_distill(config: dict) -> None:
+    """The distiller reads session transcripts and spends model calls: every
+    value is checked at load, and a wrong one refuses to start."""
+    from mainframe.distill.budget import MIN_CALLS_PER_DAY
+    d = config.get("distill")
+    if not isinstance(d, dict):
+        raise ConfigError(f"distill must be an object, got {type(d).__name__}")
+    if d.get("mode") == "publish":
+        raise ConfigError("distill.mode 'publish' is refused: nothing is published until publishing "
+                          "is built and gated; use 'shadow'")
+    if d.get("mode") not in DISTILL_MODES:
+        raise ConfigError(f"distill.mode must be one of {', '.join(DISTILL_MODES)}: {d.get('mode')!r}")
+    projects = d.get("projects")
+    if not isinstance(projects, list) or not all(isinstance(p, str) and _PLAIN_NAME.fullmatch(p)
+                                                 for p in projects):
+        raise ConfigError(f"distill.projects must be a list of plain project names under repos_dir: {projects!r}")
+    for key, low in (("interval_minutes", 1), ("max_calls_per_day", MIN_CALLS_PER_DAY)):
+        if type(d.get(key)) is not int or d[key] < low:      # bool is not an int here
+            raise ConfigError(f"distill.{key} must be a whole number >= {low}: {d.get(key)!r}")
+    if d["interval_minutes"] > 1440:            # a day; a wait past threading.TIMEOUT_MAX kills the worker
+        raise ConfigError(f"distill.interval_minutes must be at most 1440: {d['interval_minutes']!r}")
 
 
 def _reset_reranker_revision_for_model_change(current: dict, override: dict) -> None:
@@ -231,6 +262,7 @@ def load_config(config_path: Path | None = None) -> dict:
     except ValueError as error:
         raise ConfigError(str(error)) from error
     _validate_drop_headings(config["chunker"])
+    _validate_distill(config)
     return config
 
 
