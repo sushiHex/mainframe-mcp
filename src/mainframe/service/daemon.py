@@ -23,12 +23,16 @@ from mainframe.service.api import TokenMiddleware, routes
 # can find a daemon without importing the ASGI/MCP stack.
 from mainframe.service.discovery import (LOCK_HELD_EXIT, discovery_path, lock_path,  # noqa: F401
                                         read_discovery, write_discovery)
+from mainframe.service.distiller import Distiller
 from mainframe.service.mutations import MutationQueue
 from mainframe.service.scheduler import Scheduler
 from mainframe.service.watcher import Invalidation, Watcher
 
 logger = logging.getLogger(__name__)
 SLOW_STOP_WARN_SECONDS = 30.0    # how often a shutdown that is waiting out its writer says so
+# A cancelled distiller call kills its child's tree: taskkill may take 15 s,
+# then the pipes and the process are reaped for up to 5 s each.
+DISTILL_STOP_SECONDS = 30.0
 LOG_MAX_BYTES, LOG_BACKUPS = 5 * 1024 * 1024, 3    # daemon.log: at most 20 MB on disk
 _LOGGING_CONFIGURED = False      # handlers are process-wide: attach them exactly once
 
@@ -43,7 +47,7 @@ class Daemon:
         self._lock = FileLock(str(lock_path(config)))
         self._server = None
         self._started = False
-        self.mutations = self.invalidation = self.watcher = self.scheduler = None
+        self.mutations = self.invalidation = self.watcher = self.scheduler = self.distiller = None
 
     # ---- lock (before anything else is opened) ----
     def acquire(self) -> bool:
@@ -75,10 +79,16 @@ class Daemon:
         is merely idle, and letting go of the lock while the writer still
         accepts work is the very thing this refuses to do.
 
+        The distiller's thread is held to the same rule: it writes session
+        records and runs a child, and neither may outlive the lock.
+
         `filelock` is thread-local by default, so `is_locked` is only true on
         the thread that acquired — which is the thread `serve()` releases on."""
         if not self._lock.is_locked:
             return
+        if self.distiller is not None:
+            self.distiller.stop(timeout=0)
+            self._await("distiller", self.distiller.join)
         if self.mutations is not None:
             self.mutations.stop(timeout=0)
             self._await_writer()
@@ -119,6 +129,9 @@ class Daemon:
         except Exception as e:      # a dead watcher must not stop the daemon: the scheduler restarts it
             logger.warning(f"watcher failed to start: {e}")
         self.scheduler.start()
+        if self.config.get("distill", {}).get("mode", "off") != "off":
+            self.distiller = app.distiller = Distiller(self.config, app.lanes, app.events)
+            self.distiller.start()
         app.events.emit("daemon.start", pid=os.getpid(), port=self.port, version=__version__, nonce=self.nonce)
         first = app.submit("rescan", wait=False)           # reconcile what changed while we were down
         if self.config["service"].get("prewarm"):
@@ -128,6 +141,9 @@ class Daemon:
     def _stop(self):
         # Tolerates components that never started: `mount()` runs on_shutdown
         # even when on_startup raised half-way through.
+        # The distiller first: its call is cancelled now, so its child's kill
+        # overlaps the rest of the shutdown instead of following it.
+        distiller_gone = self.distiller.stop(timeout=DISTILL_STOP_SECONDS) if self.distiller else True
         if self.scheduler:
             self.scheduler.stop()
         if self.watcher:
@@ -147,20 +163,25 @@ class Daemon:
             # keeps the ORDER right — discovery must not be withdrawn while
             # this daemon can still be writing.
             self._await_writer()
+        if not distiller_gone:
+            self._await("distiller", self.distiller.join)
         self._remove_own_discovery()
 
     def _await_writer(self):
-        """Block until the mutation worker is gone. Silent when it already is,
-        so `release()` can call it unconditionally; loud when it is not,
-        because the wait is unbounded on purpose (see `release`)."""
-        if self.mutations is None or self.mutations.join(timeout=0):
+        if self.mutations is not None:
+            self._await("mutation worker", self.mutations.join)
+
+    def _await(self, what: str, join):
+        """Block until a worker is gone. Silent when it already is, so
+        `release()` can call it unconditionally; loud when it is not, because
+        the wait is unbounded on purpose (see `release`)."""
+        if join(timeout=0):
             return
-        logger.error("mutation worker is still running; holding %s until it exits",
-                     lock_path(self.config))
+        logger.error("%s is still running; holding %s until it exits", what, lock_path(self.config))
         waited = 0.0
-        while not self.mutations.join(timeout=SLOW_STOP_WARN_SECONDS):
+        while not join(timeout=SLOW_STOP_WARN_SECONDS):
             waited += SLOW_STOP_WARN_SECONDS
-            logger.warning("still waiting for the mutation worker after %.0fs", waited)
+            logger.warning("still waiting for the %s after %.0fs", what, waited)
 
     def _remove_own_discovery(self):
         """Unpublish daemon.json, but ONLY while it is still ours: a newer
