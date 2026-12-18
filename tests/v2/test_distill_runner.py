@@ -1,12 +1,15 @@
 """The one process the distiller spawns: an isolated, single-turn, tool-less
 `claude -p`, marked so its own hooks never capture."""
 import json
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from mainframe.distill import CHILD_ENV, runner
+from mainframe.distill import CHILD_ENV, runner, session
 
 FAKE = r'''
 import json, os, sys
@@ -68,11 +71,11 @@ def test_the_call_is_isolated_marked_and_fed_on_stdin(tmp_path, monkeypatch):
 
 
 def test_a_failed_call_is_a_failure_never_an_empty_success(tmp_path, monkeypatch):
-    for mode, why in (("garbage", "not JSON"), ("exit", "exit 3"), ("system", "no result"),
-                      ("empty", "no result"), ("maxturns", "no result")):
+    for mode, why in (("garbage", "bad_json"), ("exit", "exit"), ("system", "not_success"),
+                      ("empty", "not_success"), ("maxturns", "not_success")):
         command, _ = fake(tmp_path, monkeypatch, mode)
         r = runner.claude_call("haiku", "p", command=command)
-        assert not r["ok"] and why in r["error"] and r["text"] == ""
+        assert not r["ok"] and r["error"] == why and r["text"] == ""
 
 
 def test_an_unreadable_cost_is_zero_not_a_crash(tmp_path, monkeypatch):
@@ -91,7 +94,7 @@ def test_only_a_finite_non_negative_number_is_a_cost(tmp_path, monkeypatch, cost
 def test_output_that_is_not_utf8_is_a_failure_not_a_crash(tmp_path, monkeypatch):
     command, _ = fake(tmp_path, monkeypatch, "badbytes")
     r = runner.claude_call("haiku", "p", command=command)
-    assert isinstance(r, dict) and not r["ok"] and "UTF-8" in r["error"]
+    assert isinstance(r, dict) and not r["ok"] and r["error"] == "bad_json"
 
 
 def test_the_child_runs_in_an_empty_directory_of_its_own(tmp_path, monkeypatch):
@@ -108,10 +111,168 @@ def test_the_child_runs_in_an_empty_directory_of_its_own(tmp_path, monkeypatch):
 def test_a_timeout_is_a_failure(tmp_path, monkeypatch):
     command, _ = fake(tmp_path, monkeypatch, "slow")
     r = runner.claude_call("haiku", "p", command=command, timeout=0.5)
-    assert not r["ok"] and "timed out" in r["error"]
+    assert not r["ok"] and r["error"] == "timeout"
 
 
 def test_a_missing_executable_is_a_failure(monkeypatch):
     monkeypatch.setattr(runner.shutil, "which", lambda name: None)
     r = runner.claude_call("haiku", "p")
-    assert not r["ok"] and "claude" in r["error"]
+    assert not r["ok"] and r["error"] == "missing"
+
+
+def test_a_command_that_cannot_start_is_an_os_failure(tmp_path):
+    r = runner.claude_call("haiku", "p", command=[str(tmp_path / "no-such-claude.exe")])
+    assert not r["ok"] and r["error"] == "os"
+
+
+# --- the child as a process tree: cancel, timeout, large I/O ------------------
+
+CHILD = Path(__file__).with_name("fake_claude_child.py")
+SECRET = "SESSION-TEXT-IN-STDERR"
+# How soon a cancelled call returns. Not 2 s: taskkill alone takes 1.7-3 s on
+# Windows 11 (measured, the process walk), and the call waits for it so that
+# nothing of the tree outlives it.
+PROMPT = 5.0
+
+
+def child(tmp_path, monkeypatch, mode):
+    pids = tmp_path / "pids.txt"
+    monkeypatch.setenv("FAKE_MODE", mode)
+    monkeypatch.setenv("FAKE_PIDS", str(pids))
+    return [sys.executable, str(CHILD)], pids
+
+
+def read_pids(path: Path, count: int, within: float = 10.0) -> list[int]:
+    end = time.monotonic() + within
+    while True:
+        if path.exists():
+            found = [int(x) for x in path.read_text(encoding="utf-8").split()]
+            if len(found) >= count:
+                return found
+        if time.monotonic() >= end:
+            raise AssertionError(f"fewer than {count} pids were written")
+        time.sleep(0.02)
+
+
+def alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))) and code.value == 259
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def gone(pid: int, within: float = 3.0) -> bool:
+    # An orphan is reaped by init on POSIX a moment after its parent dies.
+    end = time.monotonic() + within
+    while alive(pid):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def call_in_thread(**kw):
+    box = {}
+    t = threading.Thread(target=lambda: box.update(r=runner.claude_call("haiku", **kw)), daemon=True)
+    t.start()
+    return t, box
+
+
+@pytest.mark.parametrize("prompt", ["p", "y" * (5 * 1024 * 1024)])
+def test_cancel_during_a_call_returns_cancelled_promptly(tmp_path, monkeypatch, prompt):
+    """The large prompt is never read by the child: cancel works while the
+    stdin write is blocked."""
+    command, pids = child(tmp_path, monkeypatch, "sleep")
+    cancel = threading.Event()
+    t, box = call_in_thread(prompt=prompt, command=command, cancel=cancel, timeout=60)
+    (pid,) = read_pids(pids, 1)
+    cancel.set()
+    began = time.monotonic()
+    t.join(10)
+    assert not t.is_alive() and time.monotonic() - began < PROMPT
+    assert box["r"] == {"ok": False, "text": "", "cost_usd": 0.0, "error": "cancelled"}
+    assert gone(pid)
+
+
+def test_cancel_kills_a_grandchild_that_holds_the_pipes(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "tree")
+    cancel = threading.Event()
+    t, box = call_in_thread(prompt="p", command=command, cancel=cancel, timeout=60)
+    found = read_pids(pids, 2)
+    assert all(alive(p) for p in found)
+    cancel.set()
+    began = time.monotonic()
+    t.join(10)
+    assert not t.is_alive() and time.monotonic() - began < PROMPT
+    assert box["r"]["error"] == "cancelled"
+    assert all(gone(p) for p in found)
+
+
+def test_a_timeout_kills_the_whole_tree(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "tree")
+    began = time.monotonic()
+    r = runner.claude_call("haiku", "p", command=command, timeout=2)
+    assert r["error"] == "timeout" and not r["ok"] and time.monotonic() - began < 2 + PROMPT
+    found = read_pids(pids, 2, within=0)
+    assert all(gone(p) for p in found)
+
+
+def test_a_cancel_set_before_the_call_starts_nothing(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "sleep")
+    cancel = threading.Event()
+    cancel.set()
+    assert runner.claude_call("haiku", "p", command=command, cancel=cancel)["error"] == "cancelled"
+    assert not pids.exists()
+
+
+def test_a_large_prompt_and_output_complete_without_deadlock(tmp_path, monkeypatch):
+    command, _ = child(tmp_path, monkeypatch, "big")
+    prompt = "y" * (5 * 1024 * 1024)
+    t, box = call_in_thread(prompt=prompt, command=command, cancel=threading.Event(), timeout=60)
+    t.join(30)
+    assert not t.is_alive()
+    r = box["r"]
+    assert r["ok"] and r["cost_usd"] == 0.5 and r["error"] == ""
+    assert r["text"] == f"{len(prompt)}:" + "x" * (5 * 1024 * 1024)
+
+
+@pytest.mark.parametrize("mode, category", [("stderr", "exit"), ("garbage", "bad_json"),
+                                            ("refused", "not_success")])
+def test_an_error_is_a_category_never_the_childs_output(tmp_path, monkeypatch, mode, category):
+    """stderr and stdout can carry session text; the error is logged and
+    recorded, so it names only what went wrong."""
+    command, _ = child(tmp_path, monkeypatch, mode)
+    r = runner.claude_call("haiku", "p", command=command)
+    assert r == {"ok": False, "text": "", "cost_usd": 0.0, "error": category}
+    assert SECRET not in json.dumps(r)
+
+
+def test_the_call_policy_never_retries_a_real_cancelled_call(tmp_path, monkeypatch):
+    command, pids = child(tmp_path, monkeypatch, "sleep")
+    cancel = threading.Event()
+    attempts, lines = [], []
+
+    def call(model, prompt):
+        attempts.append(model)
+        threading.Timer(0.5, cancel.set).start()
+        return runner.claude_call(model, prompt, command=command, cancel=cancel, timeout=60)
+
+    with pytest.raises(session.Cancelled):
+        session.ask(call, "haiku", "extract", 1, "p", lines.append)
+    assert attempts == ["haiku"] and [x["error"] for x in lines] == ["cancelled"]
+    assert all(gone(p) for p in read_pids(pids, 1, within=0))
