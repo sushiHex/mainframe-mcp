@@ -62,12 +62,15 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None,
     budget is given, and recorded; a failed call and a reply the loop cannot
     parse both count. `attempts(line)`, when given, logs each reservation
     before its call is launched (a failure there stops the call: it raises),
-    then the attempt's outcome."""
+    then the attempt's outcome, both naming the reservation's id."""
     for attempt in range(1, ATTEMPTS + 1):
-        if reserve is not None and not reserve():
-            raise Exhausted(f"summary {n} {which}")
+        rid = None
+        if reserve is not None:
+            rid = reserve()
+            if not rid:
+                raise Exhausted(f"summary {n} {which}")
         if attempts is not None:
-            attempts({"pass": which, "model": model, "attempt": attempt, "reserved_at": _now()})
+            attempts({"pass": which, "model": model, "attempt": attempt, "reservation": rid, "reserved_at": _now()})
         r = call(model, prompt)
         error, category = (r["error"] or "failed"), "call"
         if r["ok"]:
@@ -78,10 +81,10 @@ def ask(call, model: str, which: str, n: int, prompt: str, record, reserve=None,
                 error, category = "bad_reply", "bad_reply"
         if attempts is not None:
             try:
-                attempts({"pass": which, "model": model, "attempt": attempt,
+                attempts({"pass": which, "model": model, "attempt": attempt, "reservation": rid,
                           "outcome": "ok" if not error else ("bad_reply" if category == "bad_reply" else r["error"])})
             except OSError:
-                pass                        # the reservation line already accounts for the call
+                pass                        # the ledger's writer reports it; the reservation line accounts for the call
         record({"summary": n, "pass": which, "model": model, "ok": not error, "cost_usd": r["cost_usd"],
                 "error": error, "reply": r["text"] if r["ok"] else None})
         if not error:
@@ -132,9 +135,11 @@ def new_output(out) -> Path:
     return out
 
 
-def _append(path: Path, records) -> int:
-    """Appends JSON lines, durably; returns the file's new length."""
-    with open(path, "ab") as f:
+def _append(path: Path, records, create: bool = True) -> int:
+    """Appends JSON lines, durably; returns the file's new length. With
+    create=False a missing file is FileNotFoundError, never a new empty one."""
+    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0) | (os.O_CREAT if create else 0)
+    with os.fdopen(os.open(path, flags, 0o666), "ab") as f:
         f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8"))
         f.flush()
         os.fsync(f.fileno())
@@ -532,12 +537,13 @@ def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
 
 
 def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_model: str = "sonnet",
-               pin: tuple[str, str] | None = None, attempts: Path | None = None) -> Outcome:
+               pin: tuple[str, str] | None = None, attempts=None) -> Outcome:
     """Apply the next summary of the session's transcript, if any, and commit
     it. `call(model, prompt)` is `claude_call`'s shape; every attempt is
-    reserved on `budget` first, then logged to `attempts` (a JSONL file shared
-    by every session) before it is launched, so calls whose step never
-    commits are accounted for too."""
+    reserved on `budget` first, then recorded by `attempts(line)` (the
+    worker's ledger, shared by every session; it raises OSError when it
+    cannot) before it is launched, so calls whose step never commits are
+    accounted for too."""
     if s.blocked:
         return Outcome("blocked", s.blocked)
     if s.meta["status"] != "active":
@@ -573,7 +579,7 @@ def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_mod
     log = None
     if attempts is not None:
         def log(line):
-            _append(attempts, [{"session": s.meta["session"], "summary": summary.uuid, "n": n, **line}])
+            attempts({"session": s.meta["session"], "summary": summary.uuid, "n": n, **line})
     try:
         state, report = run_step(s.state, text, n, call, calls.append, extract_model, audit_model, budget.reserve,
                                  log)

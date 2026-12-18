@@ -81,17 +81,23 @@ class Budget:
         count, today = self._current()
         return count is not None and today < count["date"]
 
-    def reserve(self) -> bool:
-        """Count one call, persisted, before it is launched; False means the
-        call must not be made."""
+    def stored(self) -> tuple[date, int] | None:
+        """(the stored day, its count) as on disk, or None when unusable."""
+        stored, _ = self._read()
+        return None if stored is None else (stored["date"], stored["calls"])
+
+    def reserve(self) -> str:
+        """Count one call, persisted, before it is launched; the reservation's
+        id, `<day>#<n>` (the day's n-th call), which the attempt ledger
+        records, or "" when the call must not be made."""
         count, today = self._current()
         if count is None or count["calls"] >= self.limit:
-            return False
+            return ""
+        day, n = count["date"].isoformat(), count["calls"] + 1
         try:
-            write_atomic(self.path, json.dumps({"date": count["date"].isoformat(), "calls": count["calls"] + 1,
-                                                "clock_skew": today < count["date"]}))
+            write_atomic(self.path, json.dumps({"date": day, "calls": n, "clock_skew": today < count["date"]}))
         except OSError:
             self.fault = "unwritable"
-            return False
+            return ""
         self.fault = ""
-        return True
+        return f"{day}#{n}"

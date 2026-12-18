@@ -140,3 +140,10 @@ def test_the_limit_is_an_int_of_at_least_four(tmp_path, limit):
     """One summary is up to two calls of two attempts each."""
     with pytest.raises(ValueError):
         budget.Budget(tmp_path / "budget.json", limit)
+
+
+def test_each_reservation_is_named_by_its_day_and_number(tmp_path):
+    b, clock = make(tmp_path)
+    assert [b.reserve() for _ in range(2)] == ["2026-12-17#1", "2026-12-17#2"]
+    clock.day = date(2026, 12, 18)
+    assert b.reserve() == "2026-12-18#1" and b.stored() == (date(2026, 12, 18), 1)

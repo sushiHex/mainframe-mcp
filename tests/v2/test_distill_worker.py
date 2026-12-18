@@ -20,7 +20,7 @@ from mainframe.memory.lanes import Lanes
 from mainframe.service import distiller as dmod
 from mainframe.service.distiller import Distiller
 from mainframe.service.events import EventStore
-from v2.test_distill_session import Clock, Model, rec, summary
+from v2.test_distill_session import Clock, Crash, Model, rec, summary
 
 SIDS = [f"0f8e2c1a-1b2c-4d3e-8f40-5a6b7c8d9e{i:02d}" for i in range(10)]
 PDIR = None
@@ -646,13 +646,14 @@ def test_no_call_is_made_that_the_attempt_log_cannot_record(tmp_path, cfg, monke
     write(env, "alpha", SIDS[0], texts("AAA", 1))
     real = dmod.session._append
 
-    def refuse(path, records):
+    def refuse(path, records, *a, **kw):
         if Path(path).name == "attempts.jsonl":
             raise OSError(28, "no space")
-        return real(path, records)
+        return real(path, records, *a, **kw)
     monkeypatch.setattr(dmod.session, "_append", refuse)
     env.d.run_round()
     assert env.model.attempts == [] and env.d.status()["last_error"] == "io"
+    assert env.d.status()["attempts"]["fault"] == "unwritable"
 
 
 def test_a_change_to_the_runner_or_the_scrubber_freezes_a_session(tmp_path, cfg, monkeypatch):
@@ -863,3 +864,98 @@ def test_the_rotation_moves_only_when_a_session_is_served(tmp_path, cfg):
             env.d.run_round()
         env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
     assert [meta(env, s)["steps"] for s in SIDS[:4]] == [1, 1, 1, 1]
+
+
+def distill_dir(env) -> Path:
+    return Path(env.cfg["paths"]["mainframe_dir"]) / "distill"
+
+
+def ledger(env) -> list:
+    return [json.loads(x) for x in (distill_dir(env) / "attempts.jsonl").read_text("utf-8").splitlines()]
+
+
+def accounted(env) -> tuple[set, set]:
+    """(the reservations the budget counted on its day, those the ledger records for that day)."""
+    b = json.loads((distill_dir(env) / "budget.json").read_text("utf-8"))
+    want = {f"{b['date']}#{k}" for k in range(1, b["calls"] + 1)}
+    return want, {x["reservation"] for x in ledger(env) if str(x.get("reservation")).startswith(b["date"] + "#")}
+
+
+def test_every_reservation_has_an_id_its_attempt_lines_reference(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    env.d.run_round()
+    want, have = accounted(env)
+    assert want == have and len(want) == 2
+    assert [x["reservation"] for x in ledger(env) if "outcome" in x] == [x["reservation"] for x in ledger(env)
+                                                                         if "reserved_at" in x]
+
+
+def test_a_reservation_whose_line_never_landed_is_recorded_at_restart(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    real = dmod.session._append
+
+    def crash(path, records, *a, **kw):
+        if Path(path).name == "attempts.jsonl":
+            raise Crash("between the reservation and its line")
+        return real(path, records, *a, **kw)
+    with monkeypatch.context() as mp:
+        mp.setattr(dmod.session, "_append", crash)
+        with pytest.raises(Crash):
+            env.d.run_round()
+    assert env.model.attempts == []
+    env.d = distiller(env)
+    env.d.run_round()
+    want, have = accounted(env)
+    assert want == have and len(want) == 3 and env.d.status()["attempts"]["repaired"] == 1
+
+
+def test_a_torn_last_ledger_line_is_cut_and_its_reservation_recorded(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 2))
+    env.d.run_round()
+    path, budget_file = distill_dir(env) / "attempts.jsonl", distill_dir(env) / "budget.json"
+    b = json.loads(budget_file.read_text("utf-8"))
+    budget_file.write_text(json.dumps(dict(b, calls=b["calls"] + 1)), encoding="utf-8")   # reserved, then
+    with open(path, "ab") as f:
+        f.write(b'{"session": "' + SIDS[0].encode() + b'", "reserv')                     # the line torn
+    env.d = distiller(env)
+    env.d.run_round()
+    assert path.read_bytes().endswith(b"\n") and all(isinstance(x, dict) for x in ledger(env))
+    want, have = accounted(env)
+    assert want == have and env.d.status()["attempts"]["repaired"] == 1
+
+
+def test_a_missing_ledger_stops_every_call_and_reserves_nothing(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    assert (distill_dir(env) / "attempts.jsonl").read_bytes() == b""       # created with the directory
+    (distill_dir(env) / "attempts.jsonl").unlink()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    env.d = distiller(env)
+    env.d.run_round()
+    env.d.run_round()
+    assert env.model.attempts == [] and not (distill_dir(env) / "attempts.jsonl").exists()
+    assert json.loads((distill_dir(env) / "budget.json").read_text("utf-8"))["calls"] == 0
+    assert env.d.status()["attempts"]["fault"] == "missing"
+
+
+def test_a_lost_outcome_line_is_a_fault_in_the_status(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA", 1))
+    real, refused = dmod.session._append, []
+
+    def refuse(path, records, *a, **kw):
+        if Path(path).name == "attempts.jsonl" and "outcome" in records[0] and not refused:
+            refused.append(records[0])
+            raise OSError(28, "no space")
+        return real(path, records, *a, **kw)
+    monkeypatch.setattr(dmod.session, "_append", refuse)
+    env.d.run_round()
+    st = env.d.status()
+    assert refused and st["attempts"]["lost"] == 1 and st["last_error"] == "attempts"

@@ -22,7 +22,9 @@ checkout: the worker refuses to start there):
     sessions/<id>/      one record per session (distill/session.py)
     baseline.json       each enabled project's transcripts at enablement
     budget.json         the day's reserved calls; created with the directory
-    attempts.jsonl      every reserved call, logged before it is launched, and its outcome
+    attempts.jsonl      every reservation by its id, logged before its call is launched,
+                        and its outcome; created with the directory, reconciled with
+                        the budget's day at startup
     admissions.json     the last take-up sequence number given to a session
     rotation.json       the last session served: the next round starts past it
 
@@ -94,6 +96,8 @@ class Distiller:
         # (a child's tree could not be confirmed gone, and another must never
         # run beside it).
         self._halted = ""
+        self._ledger_path = self.root / "attempts.jsonl"
+        self._ledger = {"fault": "", "repaired": 0, "lost": 0, "mismatch": False}
         self._snap_lock = threading.Lock()
         self._snapshot = {"mode": self.mode, "initializing": True, "prompt_version": self.pin[0], "refused": ""}
 
@@ -175,6 +179,11 @@ class Distiller:
         # refuses the step itself before any call.
         if order:
             order = self._rotate(order)
+        if order and not self._ledger_path.is_file():
+            # Deleted since the directory was made: a reservation would be
+            # counted with no line to record it. Nothing runs until it is back.
+            self._ledger["fault"], self._last_error = "missing", "attempts"
+            order = []
         for sid in order:
             if self._stopping.is_set() or self._halted:
                 break
@@ -182,8 +191,7 @@ class Distiller:
             s = self._sessions[sid]
             try:
                 o = session.bind(s, name, path, projects[name]) or \
-                    session.apply_next(s, self._ask, self.budget, *MODELS, pin=self.pin,
-                                       attempts=self.root / "attempts.jsonl")
+                    session.apply_next(s, self._ask, self.budget, *MODELS, pin=self.pin, attempts=self._record)
             except Exception as e:            # a defect: this session's failure, never the round's
                 logger.warning("distiller session failed: %s", type(e).__name__)
                 o = session.Outcome("failed", "internal")
@@ -265,14 +273,82 @@ class Distiller:
     def _ask(self, model: str, prompt: str) -> dict:
         return self._call(model, prompt, cancel=self.cancel)
 
+    # ---- the attempt ledger ----
+
+    def _record(self, line: dict):
+        """One ledger line, appended to the file made with the directory and
+        never created here. A failure is raised (a reservation line that
+        cannot land stops its call) and shown: an outcome line lost is
+        counted, because nothing can write it again."""
+        try:
+            session._append(self._ledger_path, [line], create=False)
+        except OSError as e:
+            self._ledger["fault"] = "missing" if isinstance(e, FileNotFoundError) else "unwritable"
+            self._last_error = "attempts"
+            if "outcome" in line:
+                self._ledger["lost"] += 1
+            raise
+        self._ledger["fault"] = ""
+
+    def _reconcile(self):
+        """At startup: a torn last line (a crash mid-append) is cut, and every
+        reservation the budget counted on its day gets a line. A crash between
+        a reservation and its line, which comes before the call, leaves a
+        reservation whose call was never launched: it is recorded as
+        `unrecorded`. Lines the budget does not account for are a mismatch,
+        shown in the status; nothing is removed."""
+        try:
+            with open(self._ledger_path, "r+b") as f:
+                data = f.read()
+                end = data.rfind(b"\n") + 1
+                if end != len(data):
+                    f.truncate(end)
+                    f.flush()
+                    os.fsync(f.fileno())
+        except FileNotFoundError:
+            self._ledger["fault"] = "missing"
+            return
+        except OSError:
+            self._ledger["fault"] = "unwritable"
+            return
+        seen = set()
+        for raw in data[:end].splitlines():
+            try:
+                rid = json.loads(raw).get("reservation")
+            except (ValueError, RecursionError, AttributeError):
+                self._ledger["mismatch"] = True
+                continue
+            if isinstance(rid, str):
+                seen.add(rid)
+        stored = self.budget.stored()
+        if stored is None:
+            return
+        day = stored[0].isoformat()
+        want = [f"{day}#{k}" for k in range(1, stored[1] + 1)]
+        if any(r.startswith(day + "#") and r not in want for r in seen):
+            self._ledger["mismatch"] = True
+        missing = [r for r in want if r not in seen]
+        if missing:
+            try:
+                session._append(self._ledger_path, [{"reservation": r, "outcome": "unrecorded",
+                                                     "repaired_at": session._now()} for r in missing], create=False)
+            except OSError:
+                self._ledger["fault"] = "unwritable"
+                return
+            self._ledger["repaired"] += len(missing)
+            logger.warning("distiller ledger: %d reservations recorded at startup", len(missing))
+
     def _hydrate(self):
         ids, other = session.scan(self.sessions_root)
-        # The budget is created with the distill directory, and only then: a
-        # budget.json missing beside a baseline or a session was deleted, and
-        # fails closed rather than granting a fresh day.
+        # The budget and the ledger are created with the distill directory,
+        # and only then: one missing beside a baseline or a session was
+        # deleted, and fails closed rather than granting a fresh start.
         if not (ids or other or (self.root / "baseline.json").exists()):
             self.root.mkdir(parents=True, exist_ok=True)
             self.budget.create()
+            if not self._ledger_path.exists():
+                write_atomic(self._ledger_path, "")
+        self._reconcile()
         for sid in ids:
             try:
                 s = session.load(self.sessions_root, sid)
@@ -471,7 +547,7 @@ class Distiller:
                            "suspended": remaining < budget_mod.STEP_CALLS, "fault": fault},
                 "clock_skew": self.budget.clock_skew, "last_pass": self._last_pass,
                 "last_error": self._last_error, "prompt_version": self.pin[0], "refused": self._refused_why,
-                "halted": self._halted}
+                "halted": self._halted, "attempts": dict(self._ledger)}
         with self._snap_lock:
             self._snapshot = snap
 
