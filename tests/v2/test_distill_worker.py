@@ -847,3 +847,19 @@ def test_on_a_case_sensitive_filesystem_Repo_and_repo_never_cross(tmp_path, cfg,
 @pytest.mark.skipif(os.name != "nt", reason="Windows compares names case-blind")
 def test_on_windows_names_compare_case_blind(tmp_path):
     assert source.fold("C:/Work/Repo") == source.fold("c:\\work\\repo")
+
+
+def test_the_rotation_moves_only_when_a_session_is_served(tmp_path, cfg):
+    """The reviewer's case: four backlogged sessions, two steps a day, several
+    rounds a day and a restart every day. Rounds that serve nobody (the day
+    spent) must not move the start, or a session is skipped for days."""
+    env = make(tmp_path, cfg, limit=4)
+    env.d.run_round()
+    for i in range(4):
+        write(env, "alpha", SIDS[i], texts(f"s{i}", 4))
+    for _ in range(2):
+        env.d = distiller(env)                            # the daily restart
+        for _ in range(3):
+            env.d.run_round()
+        env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+    assert [meta(env, s)["steps"] for s in SIDS[:4]] == [1, 1, 1, 1]

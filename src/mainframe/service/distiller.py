@@ -10,8 +10,8 @@ is retried, never recorded as empty: an empty baseline would take up every old
 transcript as new.
 
 Each round advances every eligible session by at most one summary, starting
-one session further on each round, so a long backlog cannot starve the others
-of the day's budget. A failing session cools down on its own streak and
+past the last session served, so a long backlog cannot starve the others of
+the day's budget. A failing session cools down on its own streak and
 deadline; another's success never resets it. Spent budget suspends the work
 until the next day, and is not a failure. A call whose process tree cannot
 be confirmed gone (`orphan`) halts every launch until the daemon restarts.
@@ -24,7 +24,7 @@ checkout: the worker refuses to start there):
     budget.json         the day's reserved calls; created with the directory
     attempts.jsonl      every reserved call, logged before it is launched, and its outcome
     admissions.json     the last take-up sequence number given to a session
-    rotation.json       the session the last round started with
+    rotation.json       the last session served: the next round starts past it
 
 Ownership: one worker thread, started by `Daemon._start` and stopped first by
 `Daemon._stop`; the daemon keeps `.daemon.lock` until the thread has exited.
@@ -189,6 +189,8 @@ class Distiller:
                 o = session.Outcome("failed", "internal")
             self._note(sid, name, s, o)                   # after the commit: an event never re-runs a step
             self._publish()                               # after the note: its error shows at once
+            if o.kind == "step":
+                self._served(sid)
             worked |= o.kind == "step"
             if o.kind == "cancelled":
                 break
@@ -197,19 +199,23 @@ class Distiller:
         return worked
 
     def _rotate(self, order: list[str]) -> list[str]:
-        """`order` starting one session past the last round's start. The start
-        is kept on disk: a daemon restarted daily would otherwise start from
-        the same session every day and starve the last ones of the budget."""
+        """`order` starting with the session owed service: the first one past
+        the last session served. It moves only when a session is served (see
+        _served), never by a round that served nobody, and it is kept on disk:
+        a daemon restarted daily, polling a spent budget several times a day,
+        would otherwise skip sessions for days."""
         try:
-            last = json.loads((self.root / "rotation.json").read_text(encoding="utf-8")).get("start")
+            last = json.loads((self.root / "rotation.json").read_text(encoding="utf-8")).get("served")
         except (OSError, ValueError, AttributeError):
             last = None                       # fairness only: no file, or an unreadable one, starts over
         k = next((i for i, sid in enumerate(order) if isinstance(last, str) and sid > last), 0)
+        return order[k:] + order[:k]
+
+    def _served(self, sid: str):
         try:
-            write_atomic(self.root / "rotation.json", json.dumps({"start": order[k]}))
+            write_atomic(self.root / "rotation.json", json.dumps({"served": sid}))
         except OSError as e:
             logger.warning("distiller rotation not saved: %s", type(e).__name__)
-        return order[k:] + order[:k]
 
     def _resolve(self) -> dict:
         """{enumerated name: directory} of the allowlisted projects that are
