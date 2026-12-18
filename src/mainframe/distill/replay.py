@@ -19,9 +19,14 @@ from mainframe.distill.session import CallFailed
 from mainframe.memory.atomic import write_atomic
 
 
+def in_git_checkout(path) -> bool:
+    path = Path(path).resolve()
+    return any((p / ".git").exists() for p in (path, *path.parents))
+
+
 def _new_output(out: Path) -> Path:
     out = Path(out).resolve()
-    if any((p / ".git").exists() for p in (out, *out.parents)):
+    if in_git_checkout(out):
         raise ValueError(f"{out} is inside a Git checkout; replay output holds session text")
     if out.exists():
         raise ValueError(f"{out} already exists; replay never overwrites a run")

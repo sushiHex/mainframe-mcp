@@ -11,6 +11,7 @@ Only allowlisted projects are opened. The directory name encodes the session's
 cwd lossily (every non-alphanumeric becomes '-'), so two paths can share a
 directory: each transcript belongs to the project its own recorded cwd names.
 """
+import contextlib
 import hashlib
 import json
 import re
@@ -56,12 +57,26 @@ def encode(path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", _path(path))
 
 
+@contextlib.contextmanager
+def _opened(path_or_file):
+    """A binary file: the caller's own handle as given, or `path` opened.
+    A caller that verifies a transcript and then reads it passes one handle
+    to both, so the file it verified is the file it reads."""
+    if hasattr(path_or_file, "read"):
+        yield path_or_file
+    else:
+        with open(path_or_file, "rb") as f:
+            yield f
+
+
 def cwd_of(path) -> str:
     """The session's working directory: the first record's own top-level
     `cwd` (never one nested in a tool result), within the first 8 MiB; "" if
-    none. Never more than that is read, even inside one oversized record."""
+    none. Never more than that is read, even inside one oversized record.
+    `path` may be an open binary file, read from its start."""
     read = 0
-    with open(path, "rb") as f:
+    with _opened(path) as f:
+        f.seek(0)
         while read < _HEAD:
             line = f.readline(_HEAD - read)
             read += len(line)
@@ -107,9 +122,13 @@ def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
     return out
 
 
+def _hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 def _fingerprint(f, start: int, end: int) -> str:
     f.seek(start)
-    return hashlib.sha256(f.read(end - start)).hexdigest()[:16]
+    return _hash(f.read(end - start))
 
 
 def _edges(f, offset: int) -> tuple[str, str]:
@@ -151,17 +170,29 @@ def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Curs
 def checkpoints(path, cursor: Cursor = Cursor()) -> tuple[list[tuple[Summary, Cursor]], Cursor]:
     """As `read_summaries`, with each summary paired with the cursor just past
     its own record: the point to resume from once that summary, and nothing
-    after it, has been applied."""
+    after it, has been applied. `path` may be an open binary file."""
     found, ends, seen, offset = [], [], set(cursor.seen), cursor.offset
-    with open(path, "rb") as f:
+    # The first and the last 4 KiB of what has been consumed, kept as the pass
+    # reads: a checkpoint fingerprints the bytes its summary was read from,
+    # never a second read that an in-place rewrite could change in between.
+    head = tail = b""
+    with _opened(path) as f:
         size = f.seek(0, 2)
-        if offset and (size < offset or _edges(f, offset) != (cursor.head, cursor.tail)):
-            raise TranscriptChanged(f"{path}: the {offset} bytes already consumed changed")
+        if offset:
+            f.seek(0)
+            head = f.read(min(offset, _EDGE))
+            f.seek(max(0, offset - _EDGE))
+            tail = f.read(offset - max(0, offset - _EDGE))
+            if size < offset or (_hash(head), _hash(tail)) != (cursor.head, cursor.tail):
+                raise TranscriptChanged(f"{path}: the {offset} bytes already consumed changed")
         f.seek(offset)
         for line in f:
             if not line.endswith(b"\n"):
                 break
             offset += len(line)
+            if len(head) < _EDGE:
+                head += line[:_EDGE - len(head)]
+            tail = (tail + line[-_EDGE:])[-_EDGE:]
             if _MARK not in line:
                 continue
             try:
@@ -174,8 +205,5 @@ def checkpoints(path, cursor: Cursor = Cursor()) -> tuple[list[tuple[Summary, Cu
             if uuid and uuid not in seen and text.strip():
                 seen.add(uuid)
                 found.append(Summary(uuid, str(rec.get("timestamp") or ""), text))
-                ends.append((offset, frozenset(seen)))
-        # Fingerprinted after the loop: seeking inside `for line in f` would
-        # break its read-ahead. Consumed bytes are never rewritten by an append.
-        pairs = [(s, Cursor(end, *_edges(f, end), done)) for s, (end, done) in zip(found, ends)]
-        return pairs, Cursor(offset, *_edges(f, offset), frozenset(seen))
+                ends.append(Cursor(offset, _hash(head), _hash(tail), frozenset(seen)))
+        return list(zip(found, ends)), Cursor(offset, _hash(head), _hash(tail), frozenset(seen))

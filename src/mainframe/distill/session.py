@@ -152,10 +152,29 @@ def _cursor(c: source.Cursor) -> dict:
     return {"offset": c.offset, "head": c.head, "tail": c.tail, "seen": sorted(c.seen)}
 
 
-def identity(transcript) -> dict:
-    with open(transcript, "rb") as f:
-        size = f.seek(0, 2)
-        return {"size_at_takeup": size, "head": source._fingerprint(f, 0, min(size, source._EDGE))}
+class NotOwned(Exception):
+    """The transcript's own recorded cwd is not the project's path."""
+
+
+def _same_dir(a: str, b: str) -> bool:
+    return source._path(a).casefold() == source._path(b).casefold()
+
+
+def _identity(f) -> dict:
+    size = f.seek(0, 2)
+    return {"size_at_takeup": size, "head": source._fingerprint(f, 0, min(size, source._EDGE))}
+
+
+def _foreign(meta: dict, f) -> str:
+    """Why the open transcript `f` is not the one this record took up, or "".
+    Asked of the handle the step then reads: the file verified is the file read."""
+    ident = meta["identity"]
+    window = min(ident["size_at_takeup"], source._EDGE)
+    if f.seek(0, 2) < window or source._fingerprint(f, 0, window) != ident["head"]:
+        return "transcript identity differs"
+    if not _same_dir(source.cwd_of(f), meta["cwd"]):
+        return "transcript cwd differs"
+    return ""
 
 
 def scan(root) -> tuple[list[str], list[str]]:
@@ -169,17 +188,25 @@ def scan(root) -> tuple[list[str], list[str]]:
     return ids, other
 
 
-def create(root, session_id: str, project: str, transcript, pin: tuple[str, str] | None = None) -> Session:
-    """A new, empty record; refuses an id that exists, whatever its state."""
+def create(root, session_id: str, project: str, transcript, pin: tuple[str, str] | None = None, *,
+           cwd) -> Session:
+    """A new, empty record; refuses an id that exists, whatever its state,
+    and a transcript whose own cwd is not `cwd`, the project's path: checked
+    on the handle its identity is taken from (NotOwned)."""
     if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
         raise ValueError(f"not a session id: {session_id!r}")
     root = Path(root)
     final = root / session_id
     if final.exists():
         raise FileExistsError(final)
+    with open(transcript, "rb") as f:
+        if not _same_dir(source.cwd_of(f), cwd):
+            raise NotOwned(session_id)
+        ident = _identity(f)
     prompt_version, loop_sha256 = pin or running_pin()
     meta = {"schema": SCHEMA, "session": session_id, "project": project, "transcript": source._path(transcript),
-            "identity": identity(transcript), "prompt_version": prompt_version, "loop_sha256": loop_sha256,
+            "cwd": source._path(cwd),
+            "identity": ident, "prompt_version": prompt_version, "loop_sha256": loop_sha256,
             "cursor": _cursor(source.Cursor()), "steps": 0, "state": None, "logs": {"calls": 0, "steps": 0},
             "step_date": None, "steps_on_date": 0, "status": "active", "reason": ""}
     # Built aside and renamed into place: a creation that dies half-way never
@@ -205,7 +232,7 @@ def _invalid(meta, session_id: str, project, transcript) -> str:
     if meta.get("session") != session_id:
         return "names another session"
     cur, ident, logs, steps = meta.get("cursor"), meta.get("identity"), meta.get("logs"), meta.get("steps")
-    texts = ("project", "transcript", "prompt_version", "loop_sha256", "reason")
+    texts = ("project", "transcript", "cwd", "prompt_version", "loop_sha256", "reason")
     if not (all(isinstance(meta.get(k), str) for k in texts)
             and meta.get("status") in STATUSES and _n(steps) and _n(meta.get("steps_on_date"))
             and (meta.get("step_date") is None or isinstance(meta["step_date"], str))
@@ -307,11 +334,10 @@ def _commit(s: Session, n: int, summary: source.Summary, text: str, state: dict,
     _tidy(s)
 
 
-def bind(s: Session, project: str, transcript) -> Outcome | None:
-    """None when `transcript` of `project` is the one this record took up;
-    otherwise the record is marked blocked and kept. The first bytes are the
-    transcript's identity: other first bytes are another file under the same
-    name, while a change past them is `changed` (apply_next)."""
+def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
+    """None when `transcript` of `project`, at path `cwd`, is the one this
+    record took up; otherwise the record is marked blocked and kept. The file
+    itself is verified by apply_next, on the handle it reads."""
     if s.blocked or s.meta["status"] != "active":
         return None
     why = ""
@@ -319,16 +345,8 @@ def bind(s: Session, project: str, transcript) -> Outcome | None:
         why = "bound to another project"
     elif s.meta["transcript"] != source._path(transcript):
         why = "bound to another transcript"
-    else:
-        ident = s.meta["identity"]
-        window = min(ident["size_at_takeup"], source._EDGE)
-        try:
-            with open(transcript, "rb") as f:
-                same = f.seek(0, 2) >= window and source._fingerprint(f, 0, window) == ident["head"]
-        except OSError:
-            return Outcome("failed", "unreadable")
-        if not same:
-            why = "transcript identity differs"
+    elif not _same_dir(s.meta["cwd"], cwd):
+        why = "bound to another project path"
     return _mark(s, "blocked", why) if why else None
 
 
@@ -345,7 +363,14 @@ def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_mod
         return _mark(s, "frozen", "prompts or loop changed since take-up")
     _tidy(s)
     try:
-        pairs, final = source.checkpoints(s.meta["transcript"], s.cursor())
+        # One handle: its first bytes and its own cwd are verified, then the
+        # same file is read. Another file under the name (a different head, or
+        # another project's cwd past the head) is blocked before any is read.
+        with open(s.meta["transcript"], "rb") as f:
+            why = _foreign(s.meta, f)
+            if why:
+                return _mark(s, "blocked", why)
+            pairs, final = source.checkpoints(f, s.cursor())
     except source.TranscriptChanged:
         # Nothing is retired: what was committed stays as it was.
         return _mark(s, "changed", "the transcript's consumed bytes changed")

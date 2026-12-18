@@ -109,11 +109,11 @@ def reads(monkeypatch):
     checkpoints, cwd_of = source.checkpoints, source.cwd_of
 
     def spy_checkpoints(path, *a, **kw):
-        seen.append(Path(path).name)
+        seen.append(Path(getattr(path, "name", path)).name)       # a path or an open file
         return checkpoints(path, *a, **kw)
 
     def spy_cwd(path):
-        seen.append(Path(path).name)
+        seen.append(Path(getattr(path, "name", path)).name)
         return cwd_of(path)
     monkeypatch.setattr(source, "checkpoints", spy_checkpoints)
     monkeypatch.setattr(source, "cwd_of", spy_cwd)
@@ -198,6 +198,116 @@ def test_only_allowlisted_not_excluded_projects_are_ever_read(tmp_path, cfg, rea
     assert set(reads) == {f"{SIDS[0]}.jsonl"}
     assert taken(env) == [SIDS[0]] and meta(env, SIDS[0])["steps"] == 3
     assert env.d.status()["projects"] == ["alpha"]
+
+
+def test_an_exclusion_holds_whatever_case_the_allowlist_spells(tmp_path, cfg, reads):
+    """Windows opens `secretrepo` as `SecretRepo`: the exclusion is applied to
+    the project the filesystem resolves the name to, by its case rules."""
+    env = make(tmp_path, cfg, projects=("SecretRepo", "alpha"), allow=("secretrepo", "ALPHA", "nothere"),
+               exclude=("SecretRepo",))
+    env.d.run_round()
+    write(env, "SecretRepo", SIDS[0], texts("secret"))
+    for _ in range(3):
+        env.d.run_round()
+    assert SIDS[0] + ".jsonl" not in reads and env.model.attempts == [] and taken(env) == []
+    if os.name == "nt":                                   # the enumerated name, never the allowlist's spelling
+        assert env.d.status()["projects"] == ["alpha"]
+    else:
+        assert env.d.status()["projects"] == []
+
+
+def padded(env, owner, sid, texts_, dir_of="alpha"):
+    """A transcript in `dir_of`'s directory whose cwd, recorded past the first
+    4 KiB, names `owner`: a swap that keeps the head keeps the identity."""
+    d = env.pdir / source.encode(env.repos / dir_of)
+    d.mkdir(parents=True, exist_ok=True)
+    lines = [rec(type="permission-mode", mode="x" * 5000),
+             rec(type="user", cwd=str(env.repos / owner), uuid="c0", message={"content": "hi"})]
+    lines += [summary(i, t) for i, t in enumerate(texts_, 1)]
+    path = d / f"{sid}.jsonl"
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    return path
+
+
+def test_a_transcript_swapped_after_discovery_is_never_taken_up(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg, projects=("alpha", "beta"))
+    env.d.run_round()
+    padded(env, "alpha", SIDS[0], texts("AAA"))
+    real = source.transcripts
+
+    def then_swap(*a, **kw):
+        found = real(*a, **kw)
+        padded(env, "beta", SIDS[0], texts("AAA"))        # beta's session under alpha's name, same head
+        return found
+    monkeypatch.setattr(source, "transcripts", then_swap)
+    env.d.run_round()
+    assert env.model.attempts == [] and taken(env) == []
+
+
+def test_a_transcript_swapped_after_take_up_is_blocked_unread(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg, projects=("alpha", "beta"))
+    env.d.run_round()
+    padded(env, "alpha", SIDS[0], texts("AAA"))
+    real = dmod.session.create
+
+    def then_swap(*a, **kw):
+        s = real(*a, **kw)
+        padded(env, "beta", SIDS[0], texts("AAA"))
+        return s
+    monkeypatch.setattr(dmod.session, "create", then_swap)
+    env.d.run_round()
+    assert env.model.attempts == []
+    assert (meta(env, SIDS[0])["status"], meta(env, SIDS[0])["steps"]) == ("blocked", 0)
+
+
+def test_a_session_id_in_two_projects_never_blocks_the_bound_one(tmp_path, cfg):
+    """A copy under another project, discovered first, must not decide which
+    ledger the id binds to: the existing binding wins, the copy is reported."""
+    env = make(tmp_path, cfg, projects=("alpha", "beta"), allow=("alpha", "beta"))
+    env.d.run_round()
+    write(env, "beta", SIDS[0], texts("BBB"))
+    env.d.run_round()
+    assert meta(env, SIDS[0])["project"] == "beta"
+    write(env, "alpha", SIDS[0], texts("copy"))                 # alpha sorts first
+    env.d.run_round()
+    env.d.run_round()
+    assert (meta(env, SIDS[0])["status"], meta(env, SIDS[0])["steps"]) == ("active", 3)
+    copy = env.pdir / source.encode(env.repos / "alpha") / f"{SIDS[0]}.jsonl"
+    assert not any("copy fact" in p for p in env.model.prompts)
+    assert [e["session"] for e in kinds(env, "distill.ambiguous")] == [SIDS[0]]   # reported once
+    assert copy.exists()
+
+
+def test_an_id_found_twice_before_take_up_is_taken_up_nowhere(tmp_path, cfg):
+    env = make(tmp_path, cfg, projects=("alpha", "beta"), allow=("alpha", "beta"))
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "beta", SIDS[0], texts("BBB"))
+    env.d.run_round()
+    assert taken(env) == [] and env.model.attempts == []
+    assert len(kinds(env, "distill.ambiguous")) == 1
+
+
+def test_the_worker_refuses_a_distill_dir_inside_a_git_checkout(tmp_path, cfg):
+    """Session records hold session text, as replay output does."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    cfg["paths"]["mainframe_dir"] = str(checkout / "state")
+    env = make(tmp_path, cfg)
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.start()
+    assert env.d.join(timeout=5)
+    st = env.d.status()
+    assert st["worker_alive"] is False and st["refused"] == "git_checkout"
+    assert not (checkout / "state" / "distill").exists() and env.model.attempts == []
+
+
+def test_a_session_records_the_enumerated_project_name(tmp_path, cfg):
+    env = make(tmp_path, cfg, projects=("Alpha",), allow=("Alpha",))
+    env.d.run_round()
+    write(env, "Alpha", SIDS[0], texts("a", 1))
+    env.d.run_round()
+    assert meta(env, SIDS[0])["project"] == "Alpha"
 
 
 # --- rounds and cooldowns -------------------------------------------------

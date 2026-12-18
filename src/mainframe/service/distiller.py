@@ -32,6 +32,7 @@ from pathlib import Path
 
 from mainframe.distill import budget as budget_mod
 from mainframe.distill import session, source
+from mainframe.distill.replay import in_git_checkout
 from mainframe.distill.runner import claude_call
 from mainframe.memory.atomic import write_atomic
 from mainframe.service.scheduler import retry_cooldown
@@ -69,15 +70,25 @@ class Distiller:
         self._scanned: dict[str, source.Cursor] = {}     # how far a baselined transcript's growth was read
         self._turn = 0
         self._projects: list[str] = []
+        self._refused: set[str] = set()                  # allowlist names already logged as no project
+        self._ambiguous: set[str] = set()                # session ids already reported as found twice
         self._suspended_on = None
         self._last_pass = None
         self._last_error = ""
+        self._refused_why = ""                           # why the worker refused to start, a category
         self._snap_lock = threading.Lock()
-        self._snapshot = {"mode": self.mode, "initializing": True, "prompt_version": self.pin[0]}
+        self._snapshot = {"mode": self.mode, "initializing": True, "prompt_version": self.pin[0], "refused": ""}
 
     # ---- lifecycle ----
 
     def start(self):
+        # Session records hold session text: never inside a Git checkout,
+        # where one `git add -A` would commit them (replay refuses the same).
+        if in_git_checkout(self.root):
+            self._refused_why = "git_checkout"
+            logger.warning("distiller not started: %s is inside a Git checkout", self.root)
+            self._publish_quietly()
+            return
         self._thread = threading.Thread(target=self._run, name="distiller", daemon=True)
         self._thread.start()
 
@@ -119,21 +130,14 @@ class Distiller:
         one summary. True when a summary was committed (more may be waiting)."""
         if not self._hydrated:
             self._hydrate()
-        projects = {}
-        for name in self.allow:
-            d = None if self.lanes.excluded(name) else self.lanes.project_dir(name)
-            if d is not None:
-                projects[name] = d
+        projects = self._resolve()
         self._projects = sorted(projects)
         sizes = self._baseline(projects)
         found = source.transcripts(self.projects_dir, {n: projects[n] for n in sizes}) if sizes else {}
-        live = {}
-        for name, paths in found.items():
-            for p in paths:
-                live.setdefault(p.stem, (name, p))
+        live = self._unambiguous(found)
         for sid, (name, p) in live.items():
             if sid not in self._sessions:
-                self._take_up(sid, name, p, sizes[name])
+                self._take_up(sid, name, p, projects[name], sizes[name])
         now = self._clock()
         active = {sid for sid in live if sid in self._sessions and self._sessions[sid].status == "active"}
         # A cooldown outlives only an eligible session: no other may wake the worker.
@@ -151,7 +155,8 @@ class Distiller:
                 break
             name, path = live[sid]
             s = self._sessions[sid]
-            o = session.bind(s, name, path) or session.apply_next(s, self._ask, self.budget, pin=self.pin)
+            o = session.bind(s, name, path, projects[name]) or \
+                session.apply_next(s, self._ask, self.budget, pin=self.pin)
             self._publish()
             self._note(sid, name, s, o)                   # after the commit: an event never re-runs a step
             worked |= o.kind == "step"
@@ -160,6 +165,51 @@ class Distiller:
         self._last_pass = datetime.now().isoformat(timespec="seconds")
         self._publish()
         return worked
+
+    def _resolve(self) -> dict:
+        """{enumerated name: directory} of the allowlisted projects that are
+        not excluded. The exclusion is applied to the name the filesystem
+        resolves, by its case rules: on Windows `secretrepo` opens
+        `SecretRepo`, which `exclude_projects: ["SecretRepo"]` keeps out. A
+        name that resolves to no project is refused and never read."""
+        projects = {}
+        for name in self.allow:
+            found = self.lanes.project(name)
+            if found is None:
+                if name not in self._refused:
+                    self._refused.add(name)
+                    logger.warning("distill.projects names no project under repos_dir: %s", name)
+                continue
+            self._refused.discard(name)
+            identity, d = found
+            if not self.lanes.excluded(identity, fs_case=True):
+                projects[identity] = d
+        return projects
+
+    def _unambiguous(self, found: dict) -> dict:
+        """{session id: (project, transcript)}, one transcript per id. An id
+        found more than once (a copied transcript) never lets discovery order
+        pick: the transcript an existing record is bound to wins, and without
+        one the id is taken up nowhere. The others are reported once, never read."""
+        by_id: dict[str, list] = {}
+        for name, paths in found.items():
+            for p in paths:
+                by_id.setdefault(p.stem, []).append((name, p))
+        live = {}
+        for sid, places in by_id.items():
+            if len(places) == 1:
+                live[sid] = places[0]
+                self._ambiguous.discard(sid)
+                continue
+            s = self._sessions.get(sid)
+            bound = [(n, p) for n, p in places if s is not None and s.meta.get("project") == n
+                     and s.meta.get("transcript") == source._path(p)]
+            if bound:
+                live[sid] = bound[0]
+            if sid not in self._ambiguous:
+                self._ambiguous.add(sid)
+                self._emit("distill.ambiguous", None, session=sid, copies=len(places), bound=bool(bound))
+        return live
 
     def _ask(self, model: str, prompt: str) -> dict:
         return self._call(model, prompt, cancel=self.cancel)
@@ -269,13 +319,15 @@ class Distiller:
         except OSError:
             return None
 
-    def _take_up(self, sid: str, project: str, path: Path, sizes: dict):
+    def _take_up(self, sid: str, project: str, path: Path, project_path: Path, sizes: dict):
         key = _key(path)
         if key in sizes and not self._grew(path, key, sizes[key]):
             return
         try:
-            s = session.create(self.sessions_root, sid, project, path, pin=self.pin)
+            s = session.create(self.sessions_root, sid, project, path, pin=self.pin, cwd=project_path)
         except ValueError:                    # not a session id: not a main-thread transcript of ours
+            return
+        except session.NotOwned:              # replaced since discovery by another project's transcript
             return
         except FileExistsError:
             s = session.load(self.sessions_root, sid)
@@ -320,7 +372,7 @@ class Distiller:
                 "budget": {"limit": self.budget.limit, "remaining": remaining,
                            "suspended": remaining < budget_mod.STEP_CALLS, "fault": fault},
                 "clock_skew": self.budget.clock_skew, "last_pass": self._last_pass,
-                "last_error": self._last_error, "prompt_version": self.pin[0]}
+                "last_error": self._last_error, "prompt_version": self.pin[0], "refused": self._refused_why}
         with self._snap_lock:
             self._snapshot = snap
 

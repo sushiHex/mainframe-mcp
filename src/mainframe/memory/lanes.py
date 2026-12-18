@@ -14,7 +14,7 @@ by a path substring.
 import logging
 import os
 import re
-from fnmatch import fnmatchcase
+from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path
 
 from mainframe.core.classify import (CAPTURE_LANE, KNOWLEDGE_DIRS, KNOWLEDGE_LANE,
@@ -122,18 +122,30 @@ class Lanes:
             fnmatchcase(project_name, g) for g in self.include_projects)
         return included and not self.excluded(project_name)
 
-    def excluded(self, project_name: str) -> bool:
-        return any(fnmatchcase(project_name, g) for g in self.exclude_projects)
+    def excluded(self, project_name: str, fs_case: bool = False) -> bool:
+        """`fs_case` matches by the filesystem's case rules (case-blind on
+        Windows), for a name the filesystem itself resolved."""
+        match = fnmatch if fs_case else fnmatchcase
+        return any(match(project_name, g) for g in self.exclude_projects)
 
-    def project_dir(self, name: str):
-        """The project's own directory under repos_dir, or None: a junction or
-        symlink is not followed, as the enumerators do not follow it."""
-        d = self.repos_dir / name
-        if name.startswith(".") or not d.is_dir():
+    def project(self, name: str):
+        """(its enumerated name, its directory) for the project under repos_dir
+        that the filesystem opens as `name`, or None. Windows opens `secretrepo`
+        as `SecretRepo`, so the name is matched against the enumeration by the
+        filesystem's case rules, and the caller gets the enumerated identity to
+        apply exclusions to. A junction or symlink is not followed, as the
+        enumerators do not follow it."""
+        want = os.path.normcase(name)
+        try:
+            entries = sorted(self.repos_dir.iterdir())
+        except OSError:
             return None
-        if os.path.normcase(os.path.realpath(d)) != os.path.normcase(os.path.join(self._repos_real, name)):
-            return None
-        return d
+        for d in entries:
+            if os.path.normcase(d.name) != want or d.name.startswith(".") or not d.is_dir():
+                continue
+            if os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.join(self._repos_real, d.name)):
+                return d.name, d
+        return None
 
     # ---- knowledge ----
 

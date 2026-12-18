@@ -15,6 +15,7 @@ OTHER = "0f8e2c1a-1b2c-4d3e-8f40-5a6b7c8d9e02"
 TEXTS = ["- The watcher debounces for two seconds.\n- password: correct-horse-battery",
          "- The index rebuilds when the model path changes.",
          "- Captures are immutable once written.\n- RETIRE: the watcher no longer debounces at all."]
+CWD = "C:/work/alpha"                 # synthetic: a cwd is compared as text, never opened
 
 
 def rec(**fields):
@@ -26,8 +27,11 @@ def summary(i, text):
                message={"content": text})
 
 
-def transcript(path: Path, texts=TEXTS):
-    lines = [rec(type="permission-mode", mode="default")]
+def transcript(path: Path, texts=TEXTS, cwd=None):
+    # The first record fills the 4 KiB identity window, as a real session's
+    # opening records do: a change past it is `changed`, not another file.
+    lines = [rec(type="permission-mode", mode="default", pad="p" * source._EDGE),
+             rec(type="user", cwd=cwd or CWD, uuid="c0", message={"content": "hi"})]
     for i, t in enumerate(texts, 1):
         lines += [summary(i, t), rec(type="assistant", uuid=f"x{i}", message={"content": "ok"})]
     path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
@@ -38,10 +42,11 @@ class Model:
     """Fake `claude_call`: extract adds the summary's first bullet, and retires
     A001 when the summary says RETIRE; audit changes nothing. Counts attempts."""
     def __init__(self, fail=None):
-        self.attempts, self.fail = [], fail
+        self.attempts, self.prompts, self.fail = [], [], fail
 
     def __call__(self, model, prompt, **kw):
         self.attempts.append(model)
+        self.prompts.append(prompt)
         if self.fail and self.fail(model, prompt):
             return {"ok": False, "text": "", "cost_usd": 0.0, "error": self.fail(model, prompt)}
         text = prompt.rsplit("SUMMARY:\n", 1)[1]
@@ -68,7 +73,7 @@ def new(tmp_path, texts=TEXTS, limit=100):
     tmp_path.mkdir(parents=True, exist_ok=True)
     t = transcript(tmp_path / "t.jsonl", texts)
     root = tmp_path / "sessions"
-    s = session.create(root, SID, "alpha", t)
+    s = session.create(root, SID, "alpha", t, cwd=CWD)
     return root, t, s, budget_mod.Budget(tmp_path / "budget.json", limit, clock=Clock())
 
 
@@ -336,12 +341,12 @@ def test_a_damaged_record_is_blocked_kept_and_never_reinitialised(tmp_path, dama
     assert session.apply_next(loaded, model, b).kind == "blocked" and model.attempts == []
     assert (s.dir / "session.json").read_bytes() == kept
     with pytest.raises(FileExistsError):
-        session.create(root, SID, "alpha", t)
+        session.create(root, SID, "alpha", t, cwd=CWD)
 
 
 def test_one_blocked_session_leaves_the_others_running(tmp_path):
     root, t, s, b = new(tmp_path)
-    other = session.create(root, OTHER, "alpha", transcript(tmp_path / "t2.jsonl"))
+    other = session.create(root, OTHER, "alpha", transcript(tmp_path / "t2.jsonl"), cwd=CWD)
     corrupt_json(s)
     assert session.load(root, SID, "alpha", t).status == "blocked"
     assert session.apply_next(session.load(root, OTHER, "alpha", tmp_path / "t2.jsonl"), Model(), b).kind == "step"
@@ -352,7 +357,7 @@ def test_one_blocked_session_leaves_the_others_running(tmp_path):
 def test_session_ids_must_be_uuid_shaped(tmp_path, bad):
     t = transcript(tmp_path / "t.jsonl")
     with pytest.raises(ValueError):
-        session.create(tmp_path / "sessions", bad, "alpha", t)
+        session.create(tmp_path / "sessions", bad, "alpha", t, cwd=CWD)
     assert session.load(tmp_path / "sessions", bad).status == "blocked"
 
 
@@ -362,6 +367,35 @@ def test_scan_reports_anything_but_sessions(tmp_path):
     (root / OTHER.upper()).mkdir()
     assert session.scan(root) == ([SID], [OTHER.upper(), "notes.txt"])
     assert session.scan(tmp_path / "none") == ([], [])
+
+
+def test_a_transcript_of_another_cwd_is_never_taken_up(tmp_path):
+    t = transcript(tmp_path / "t.jsonl", cwd="C:/work/beta")
+    with pytest.raises(session.NotOwned):
+        session.create(tmp_path / "sessions", SID, "alpha", t, cwd=CWD)
+    assert not (tmp_path / "sessions" / SID).exists()
+
+
+def test_a_cwd_changed_past_the_head_blocks_before_anything_is_read(tmp_path):
+    """The head is the first 4 KiB; a cwd recorded past it is checked on its own."""
+    def padded(cwd):
+        lines = [rec(type="permission-mode", mode="x" * 5000), rec(type="user", cwd=cwd, uuid="c0"),
+                 summary(1, TEXTS[0])]
+        (tmp_path / "t.jsonl").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+        return tmp_path / "t.jsonl"
+    t = padded(CWD)
+    s = session.create(tmp_path / "sessions", SID, "alpha", t, cwd=CWD)
+    padded("C:/work/beta")
+    model = Model()
+    o = session.apply_next(s, model, budget_mod.Budget(tmp_path / "budget.json", 100, clock=Clock()))
+    assert (o.kind, o.category, model.attempts) == ("blocked", "transcript cwd differs", [])
+
+
+def test_a_record_bound_to_another_project_path_is_blocked(tmp_path):
+    root, t, s, b = new(tmp_path)
+    assert session.bind(s, "alpha", t, CWD) is None
+    assert session.bind(s, "alpha", t, "C:/work/elsewhere").kind == "blocked"
+    assert session.load(root, SID, "alpha", t).meta["reason"] == "bound to another project path"
 
 
 def test_a_new_session_records_what_it_is_bound_to(tmp_path):

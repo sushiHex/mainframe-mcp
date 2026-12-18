@@ -111,6 +111,28 @@ def test_each_summary_carries_the_cursor_just_past_its_record(tmp_path):
     assert source.read_summaries(p, start) == ([s for s, _ in pairs], final)
 
 
+def test_a_checkpoint_fingerprints_the_bytes_it_consumed(tmp_path, monkeypatch):
+    """An in-place rewrite just after the read must not bind the old text to
+    the new bytes' fingerprint: the next read reports the change."""
+    p = write(tmp_path / "s.jsonl", [summary("u1", "the original text")])
+    rewritten = []
+
+    def rewrite():
+        if not rewritten:
+            rewritten.append(True)
+            with open(p, "r+b") as f:                     # same length, another text
+                f.write(p.read_bytes().replace(b"original", b"replaced"))
+    real = source._edges
+    monkeypatch.setattr(source, "_edges", lambda f, off: (rewrite(), real(f, off))[1])
+    pairs, final = source.checkpoints(p)
+    rewrite()
+    monkeypatch.undo()
+    assert pairs[0][0].text == "the original text"
+    for cursor in (pairs[0][1], final):
+        with pytest.raises(source.TranscriptChanged):
+            source.checkpoints(p, cursor)
+
+
 def test_malformed_and_unrelated_lines_are_skipped(tmp_path):
     p = write(tmp_path / "s.jsonl", [
         "not json", '{"isCompactSummary": "yes"',
