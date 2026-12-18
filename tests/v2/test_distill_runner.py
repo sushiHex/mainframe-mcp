@@ -276,3 +276,26 @@ def test_the_call_policy_never_retries_a_real_cancelled_call(tmp_path, monkeypat
         session.ask(call, "haiku", "extract", 1, "p", lines.append)
     assert attempts == ["haiku"] and [x["error"] for x in lines] == ["cancelled"]
     assert all(gone(p) for p in read_pids(pids, 1, within=0))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows creation flags")
+def test_no_child_opens_a_console_window(monkeypatch):
+    """The daemon runs under pythonw: a console child would open a window per
+    call. The call keeps its own process group, for the tree kill."""
+    import subprocess
+    seen = {}
+
+    def popen(*a, **kw):
+        seen.update(kw)
+        raise OSError("not started")
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
+    assert runner.claude_call("haiku", "p", command=["claude"])["error"] == "os"
+    assert seen["creationflags"] & subprocess.CREATE_NO_WINDOW
+    assert seen["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+
+    def run(*a, **kw):
+        seen["taskkill"] = kw["creationflags"]
+        return subprocess.CompletedProcess(a, 0)
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    runner._kill_tree(type("Proc", (), {"pid": 1, "kill": lambda self: None})())
+    assert seen["taskkill"] & subprocess.CREATE_NO_WINDOW

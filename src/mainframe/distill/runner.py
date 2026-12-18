@@ -86,8 +86,10 @@ def _exchange(argv: list[str], data: bytes, timeout: float, cwd: str, env: dict,
     """(category, returncode, stdout); category is "" when the child ran to
     its end. The pipes are served by `communicate` on a thread of its own, so
     a cancel or a timeout is seen even while a write or a read is blocked."""
-    group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
-             else {"start_new_session": True})
+    # The daemon runs under pythonw: without CREATE_NO_WINDOW every call would
+    # open a console window of its own.
+    group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+             if os.name == "nt" else {"start_new_session": True})
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             cwd=cwd, env=env, **group)
     box = {}
