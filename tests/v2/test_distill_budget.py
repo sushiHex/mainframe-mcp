@@ -18,7 +18,10 @@ class Clock:
 
 def make(tmp_path, limit=4, day=date(2026, 12, 17)):
     clock = Clock(day)
-    return budget.Budget(tmp_path / "budget.json", limit, clock=clock), clock
+    b = budget.Budget(tmp_path / "budget.json", limit, clock=clock)
+    if not (tmp_path / "budget.json").exists():
+        b.create()                                       # as the worker does at activation
+    return b, clock
 
 
 def saved(tmp_path):
@@ -99,6 +102,37 @@ def test_a_reservation_that_cannot_be_saved_is_refused(tmp_path, monkeypatch):
         raise OSError(28, "no space")
     monkeypatch.setattr(budget, "write_atomic", full)
     assert not b.reserve() and b.fault == "unwritable"
+
+
+def test_a_budget_deleted_after_creation_fails_closed(tmp_path):
+    """A missing file is not a first use: deleting it must not grant a new day."""
+    b, _ = make(tmp_path)
+    for _ in range(4):
+        b.reserve()
+    (tmp_path / "budget.json").unlink()
+    assert not b.reserve() and b.remaining() == 0 and b.fault == "missing"
+    assert not (tmp_path / "budget.json").exists()
+
+
+def test_create_writes_a_zero_count_only_where_there_is_none(tmp_path):
+    b = budget.Budget(tmp_path / "budget.json", 4, clock=Clock(date(2026, 12, 17)))
+    assert b.remaining() == 0 and b.fault == "missing"
+    assert b.create() is True and b.remaining() == 4 and b.fault == ""
+    b.reserve()
+    assert b.create() is False and saved(tmp_path)["calls"] == 1
+
+
+def test_a_write_fault_stays_until_a_reservation_is_saved(tmp_path, monkeypatch):
+    b, _ = make(tmp_path)
+    real = budget.write_atomic
+
+    def full(*a, **kw):
+        raise OSError(28, "no space")
+    monkeypatch.setattr(budget, "write_atomic", full)
+    assert not b.reserve() and b.fault == "unwritable"
+    assert b.remaining() == 4 and b.fault == "unwritable"          # a read does not clear it
+    monkeypatch.setattr(budget, "write_atomic", real)
+    assert b.reserve() and b.fault == ""
 
 
 @pytest.mark.parametrize("limit", [3, 0, -1, True, 4.0, "60"])

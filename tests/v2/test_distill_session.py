@@ -69,12 +69,18 @@ class Clock:
         return self.day
 
 
+def budget(path, limit=100):
+    b = budget_mod.Budget(path, limit, clock=Clock())
+    b.create()                                          # as the worker does for a new distill directory
+    return b
+
+
 def new(tmp_path, texts=TEXTS, limit=100):
     tmp_path.mkdir(parents=True, exist_ok=True)
     t = transcript(tmp_path / "t.jsonl", texts)
     root = tmp_path / "sessions"
     s = session.create(root, SID, "alpha", t, cwd=CWD)
-    return root, t, s, budget_mod.Budget(tmp_path / "budget.json", limit, clock=Clock())
+    return root, t, s, budget(tmp_path / "budget.json", limit)
 
 
 def lines(path: Path):
@@ -528,7 +534,7 @@ def test_the_cli_exports_a_session(tmp_path, capsys):
     mainframe_dir = tmp_path / "mf"
     t = transcript(tmp_path / "t.jsonl")
     s = session.create(mainframe_dir / "distill" / "sessions", SID, "alpha", t, cwd=CWD)
-    session.apply_next(s, Model(), budget_mod.Budget(tmp_path / "budget.json", 100, clock=Clock()))
+    session.apply_next(s, Model(), budget(tmp_path / "budget.json"))
     config = {"paths": {"mainframe_dir": str(mainframe_dir)}}
     assert cli.main(["distill", "export", SID, "--out", str(tmp_path / "x")], config=config) == 0
     gate_check(tmp_path / "x" / SID)
@@ -554,7 +560,7 @@ def test_a_cwd_changed_past_the_head_blocks_before_anything_is_read(tmp_path):
     s = session.create(tmp_path / "sessions", SID, "alpha", t, cwd=CWD)
     padded("C:/work/beta")
     model = Model()
-    o = session.apply_next(s, model, budget_mod.Budget(tmp_path / "budget.json", 100, clock=Clock()))
+    o = session.apply_next(s, model, budget(tmp_path / "budget.json"))
     assert (o.kind, o.category, model.attempts) == ("blocked", "transcript cwd differs", [])
 
 

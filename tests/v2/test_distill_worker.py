@@ -447,6 +447,36 @@ def test_budget_exhaustion_suspends_and_resumes_the_next_day(tmp_path, cfg):
     assert st["budget"]["suspended"] is False and st["steps_today"] == 1 and st["calls_today"] == 2
 
 
+def test_a_spent_budget_still_classifies_every_session(tmp_path, cfg):
+    """Frozen, changed and blocked need no call: a spent day must not hide them."""
+    env = make(tmp_path, cfg, limit=4, pin=("v0", "0" * 64))
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"), pad=5000)
+    env.d.run_round()                                     # two steps: the day is spent
+    write(env, "alpha", SIDS[1], texts("rewritten"), pad=5000)
+    env.d.run_round()
+    assert meta(env, SIDS[1])["status"] == "changed"
+    env.d = distiller(env)                                # the running code differs
+    env.d.run_round()
+    assert meta(env, SIDS[0])["status"] == "frozen" and len(env.model.attempts) == 4
+
+
+def test_the_budget_is_created_once_and_its_loss_stops_all_calls(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    budget_file = Path(cfg["paths"]["mainframe_dir"]) / "distill" / "budget.json"
+    assert json.loads(budget_file.read_text(encoding="utf-8"))["calls"] == 0
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    env.d.run_round()
+    budget_file.unlink()
+    env.d = distiller(env)                                # a restart does not recreate it either
+    for _ in range(2):
+        env.d.run_round()
+    assert len(env.model.attempts) == 2 and not budget_file.exists()
+    assert env.d.status()["budget"]["fault"] == "missing" and env.d.status()["last_error"] == "budget"
+
+
 # --- events and status ----------------------------------------------------
 
 def test_no_model_text_reaches_events_or_status(tmp_path, cfg):

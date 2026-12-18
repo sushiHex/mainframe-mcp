@@ -143,9 +143,9 @@ class Distiller:
         self._deadline = {k: v for k, v in self._deadline.items() if k in active}
         order = sorted(sid for sid in active if self._deadline.get(sid, -math.inf) <= now)
         worked = False
-        if order and not self.budget.can_start():
-            self._suspend()
-            order = []
+        # A spent budget does not skip the round: every session is still
+        # classified (frozen, changed, blocked need no call), and apply_next
+        # refuses the step itself before any call.
         if order:
             k = self._turn % len(order)
             order, self._turn = order[k:] + order[:k], self._turn + 1
@@ -159,7 +159,7 @@ class Distiller:
             self._publish()
             self._note(sid, name, s, o)                   # after the commit: an event never re-runs a step
             worked |= o.kind == "step"
-            if o.kind in ("exhausted", "cancelled"):
+            if o.kind == "cancelled":
                 break
         self._last_pass = datetime.now().isoformat(timespec="seconds")
         self._publish()
@@ -214,7 +214,13 @@ class Distiller:
         return self._call(model, prompt, cancel=self.cancel)
 
     def _hydrate(self):
-        ids, _ = session.scan(self.sessions_root)
+        ids, other = session.scan(self.sessions_root)
+        # The budget is created with the distill directory, and only then: a
+        # budget.json missing beside a baseline or a session was deleted, and
+        # fails closed rather than granting a fresh day.
+        if not (ids or other or (self.root / "baseline.json").exists()):
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.budget.create()
         for sid in ids:
             s = self._sessions[sid] = session.load(self.sessions_root, sid)
             if s.blocked:
@@ -229,6 +235,8 @@ class Distiller:
         if o.kind == "step":
             self._emit("distill.step", project, session=sid, summary=o.summary,
                        live=len(s.state["accepted"]), pending=len(s.state["pending"]))
+        elif o.kind == "failed" and o.category == "budget" and not o.summary:
+            self._suspend()                   # refused before any call: the budget's fault, not the session's
         elif o.kind == "failed":
             # retry_cooldown floors at 60 s even for 0 failures: only a real streak cools down.
             n = self._failures[sid] = self._failures.get(sid, 0) + 1

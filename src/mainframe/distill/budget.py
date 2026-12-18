@@ -5,7 +5,8 @@ reservation is on disk first: a crash after it costs a call never made, never
 a call uncounted. The day is the local date at reservation, and the stored day
 only moves forward: a clock set back keeps counting against the latest day
 seen (flagged as clock skew), so it cannot reopen a spent day. A file that
-cannot be read or written stops all calls until someone looks at it.
+is missing (once created), or cannot be read or written, stops all calls
+until someone looks at it.
 """
 import json
 from datetime import date, datetime
@@ -24,34 +25,47 @@ class Budget:
             raise ValueError(f"max_calls_per_day must be an int >= {MIN_CALLS_PER_DAY}: {max_calls_per_day!r}")
         self.path, self.limit = Path(path), max_calls_per_day
         self.today = clock or (lambda: datetime.now().date())
-        self.fault = ""     # "unreadable" or "unwritable" when the last operation failed closed
+        # "missing", "unreadable" or "unwritable" when the last operation
+        # failed closed. A write fault stays until a reservation is saved: a
+        # read in between proves nothing about the next write.
+        self.fault = ""
 
-    def _read(self) -> dict | None:
-        """The stored count, {} when there is none yet, None when unreadable."""
+    def create(self) -> bool:
+        """A zero count, written only where there is no file: the worker
+        creates it once, for a new distill directory. Afterwards a missing
+        file is a fault, never a first use: deleting it must not grant a day."""
+        if self.path.exists():
+            return False
+        write_atomic(self.path, json.dumps({"date": self.today().isoformat(), "calls": 0, "clock_skew": False}))
+        return True
+
+    def _read(self) -> tuple[dict | None, str]:
+        """(the stored count, "") or (None, why it cannot be used)."""
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
-            return {}
+            return None, "missing"
         except OSError:
-            return None
+            return None, "unreadable"
         try:
             obj = json.loads(raw.decode("utf-8"))
             day = date.fromisoformat(obj["date"])
             calls = obj["calls"]
         except (ValueError, TypeError, KeyError, AttributeError):
-            return None
+            return None, "unreadable"
         if type(calls) is not int or calls < 0:
-            return None
-        return {"date": day, "calls": calls}
+            return None, "unreadable"
+        return {"date": day, "calls": calls}, ""
 
     def _current(self) -> tuple[dict | None, date]:
-        """(the count that applies now, today), or (None, today) when unreadable."""
-        stored, today = self._read(), self.today()
+        """(the count that applies now, today), or (None, today) when it cannot be used."""
+        (stored, why), today = self._read(), self.today()
         if stored is None:
-            self.fault = "unreadable"
+            self.fault = why
             return None, today
-        self.fault = ""
-        if not stored or today > stored["date"]:
+        if self.fault != "unwritable":
+            self.fault = ""
+        if today > stored["date"]:
             return {"date": today, "calls": 0}, today
         return stored, today
 
@@ -79,4 +93,5 @@ class Budget:
         except OSError:
             self.fault = "unwritable"
             return False
+        self.fault = ""
         return True
