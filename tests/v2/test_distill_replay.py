@@ -60,7 +60,7 @@ def test_each_run_starts_fresh_and_keeps_every_reply(tmp_path):
         assert len((run / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 2
     assert result["abcdef12-0000"]["runs"][0] == {"run": 1, "summaries": 2, "live": 1, "pending": 0,
                                                   "cost_usd": 0.04, "error": ""}
-    assert sorted(p.name for p in (session / "summaries").iterdir()) == ["summary-01.md", "summary-02.md"]
+    assert sorted(p.name for p in (session / "summaries").iterdir()) == ["summary-001.md", "summary-002.md"]
 
 
 def test_the_model_never_sees_a_secret_and_neither_does_the_summary_copy(tmp_path):
@@ -68,7 +68,7 @@ def test_the_model_never_sees_a_secret_and_neither_does_the_summary_copy(tmp_pat
     model = Model()
     replay.replay([t], tmp_path / "out", call=model)
     assert all("correct-horse" not in prompt for _, prompt in model.prompts)
-    assert "correct-horse" not in (tmp_path / "out" / "s" / "summaries" / "summary-01.md").read_text(encoding="utf-8")
+    assert "correct-horse" not in (tmp_path / "out" / "s" / "summaries" / "summary-001.md").read_text(encoding="utf-8")
 
 
 def test_the_manifest_names_the_exact_state_machine(tmp_path):

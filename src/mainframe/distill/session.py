@@ -1,9 +1,10 @@
 """One session's distillation on disk, advanced one summary at a time.
 
-The record is replay's layout, so the gate's tools read it unchanged:
+The record is replay's layout; `export` copies its committed part out for
+the gate's tools, which read every file they find:
 
     <id>/session.json               the commit point (schema 1)
-    <id>/summaries/summary-NN.md    each summary as the model saw it, scrubbed
+    <id>/summaries/summary-NNN.md   each summary as the model saw it, scrubbed
     <id>/run-1/calls.jsonl          every call of every committed step, replies in full
     <id>/run-1/steps.jsonl          one line per committed step
     <id>/run-1/state-NN.json        the state after step NN, named by session.json
@@ -13,7 +14,7 @@ A step writes its summary and state under new names, appends its lines, then
 rewrites session.json naming them, with the cursor just past that summary:
 that one atomic write commits it. A crash before it leaves the old commit in
 force and the summary runs again (its calls repeat, already counted by the
-budget); lines a crashed commit appended are cut off by the next one.
+budget); what a crashed commit left is cut off at the next load or step.
 A record that does not validate is blocked and kept as it is, never started
 again from empty: the state is cumulative.
 """
@@ -22,6 +23,7 @@ import json
 import os
 import re
 import shutil
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,8 +90,30 @@ def step_line(n: int, state: dict, report: dict) -> dict:
     return {"summary": n, **report, "live": len(state["accepted"]), "pending": len(state["pending"])}
 
 
+def summary_name(n: int) -> str:
+    # Three digits: the gate's tools sort by name, and summary-100 must not sort before summary-11.
+    return f"summary-{n:03d}.md"
+
+
 def write_summary(directory: Path, n: int, s: source.Summary, text: str):
-    write_atomic(Path(directory) / f"summary-{n:02d}.md", f"<!-- {s.timestamp} {s.uuid} -->\n{text}")
+    write_atomic(Path(directory) / summary_name(n), f"<!-- {s.timestamp} {s.uuid} -->\n{text}")
+
+
+def in_git_checkout(path) -> bool:
+    path = Path(path).resolve()
+    return any((p / ".git").exists() for p in (path, *path.parents))
+
+
+def new_output(out) -> Path:
+    """A new directory outside any Git checkout: what is written there holds
+    session text."""
+    out = Path(out).resolve()
+    if in_git_checkout(out):
+        raise ValueError(f"{out} is inside a Git checkout; it would hold session text")
+    if out.exists():
+        raise ValueError(f"{out} already exists; it is never overwritten")
+    out.mkdir(parents=True)
+    return out
 
 
 def _append(path: Path, records) -> int:
@@ -253,16 +277,76 @@ def _invalid(meta, session_id: str, project, transcript) -> str:
     return ""
 
 
-def _size(path: Path) -> int:
+def _items(d, rev: bool) -> bool:
+    return isinstance(d, dict) and all(
+        isinstance(v, dict) and v.get("id") == k and isinstance(v.get("statement"), str)
+        and (not rev or type(v.get("rev")) is int) for k, v in d.items())
+
+
+def _bad_state(state) -> bool:
+    """Not of the loop's shape: one wrong value (`accepted: null`) would break
+    every later step and every status snapshot."""
+    if not (isinstance(state, dict) and set(state) == _STATE_KEYS):
+        return True
+    seq = state["seq"]
+    return not (_items(state["accepted"], rev=True) and _items(state["pending"], rev=False)
+                and all(isinstance(state[k], list) and all(isinstance(x, dict) for x in state[k])
+                        for k in ("retired", "rejected"))
+                and isinstance(seq, dict) and set(seq) == {"A", "P"} and all(_n(v) for v in seq.values()))
+
+
+def _committed_lines(path: Path, length: int) -> list | None:
+    """The log's committed prefix as JSON objects, or None unless it ends at
+    a line end exactly at `length` and every line parses."""
+    if not length:
+        return []
     try:
-        return path.stat().st_size
+        with open(path, "rb") as f:
+            data = f.read(length)
     except FileNotFoundError:
-        return 0
+        return None
+    if len(data) != length or not data.endswith(b"\n"):
+        return None
+    try:
+        lines = [json.loads(x) for x in data.decode("utf-8").split("\n")[:-1]]
+    except ValueError:
+        return None
+    return lines if all(isinstance(x, dict) for x in lines) else None
 
 
-def load(root, session_id: str, project: str | None = None, transcript=None) -> Session:
+def _bad_logs(run: Path, meta: dict) -> str:
+    """The committed lines are exactly the committed steps: one step line per
+    summary, numbered 1..steps, and one good extract and one good audit reply
+    for each, as the gate's rebuild needs. A committed length moved (a 0
+    would let the next commit cut the whole history) fails here."""
+    steps = meta["steps"]
+    step_lines = _committed_lines(run / "steps.jsonl", meta["logs"]["steps"])
+    calls = _committed_lines(run / "calls.jsonl", meta["logs"]["calls"])
+    if step_lines is None or calls is None:
+        return "committed lines missing or malformed"
+    if [x.get("summary") for x in step_lines] != list(range(1, steps + 1)):
+        return "step lines do not match the steps"
+    if not all(type(c.get("summary")) is int and 1 <= c["summary"] <= steps for c in calls):
+        return "call lines do not match the steps"
+    good = Counter((c["summary"], c.get("pass")) for c in calls if c.get("ok") is True and isinstance(c.get("reply"), str))
+    if good != Counter((n, p) for n in range(1, steps + 1) for p in ("extract", "audit")):
+        return "call lines do not match the steps"
+    return ""
+
+
+def load(root, session_id: str, project: str | None = None, transcript=None, tidy: bool = True) -> Session:
     """The committed record, or one marked blocked with the reason; never
-    raises for what is on disk, and never writes."""
+    raises for what is on disk. A blocked record is never written; a valid
+    one has what an uncommitted step left cut off at once (`tidy`), so the
+    files on disk are the commit, whether or not another step ever runs.
+    Only the worker may tidy: a reader beside it passes tidy=False."""
+    s = _load(root, session_id, project, transcript)
+    if tidy and not s.blocked:
+        _tidy(s)
+    return s
+
+
+def _load(root, session_id: str, project, transcript) -> Session:
     d = Path(root) / str(session_id)
     if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
         return Session(d, {}, None, blocked="not a session id")
@@ -275,16 +359,58 @@ def load(root, session_id: str, project: str | None = None, transcript=None) -> 
         state = loop.new_state()
         if meta["steps"]:
             state = json.loads((d / RUN / meta["state"]).read_text(encoding="utf-8"))
-            if not (isinstance(state, dict) and set(state) == _STATE_KEYS):
+            if _bad_state(state):
                 return Session(d, meta, None, blocked="malformed state")
-            if not (d / "summaries" / f"summary-{meta['steps']:02d}.md").is_file():
+            if not (d / "summaries" / summary_name(meta["steps"])).is_file():
                 return Session(d, meta, None, blocked="summary missing")
-        if _size(d / RUN / "calls.jsonl") < meta["logs"]["calls"] or \
-                _size(d / RUN / "steps.jsonl") < meta["logs"]["steps"]:
-            return Session(d, meta, None, blocked="committed lines missing")
+        why = _bad_logs(d / RUN, meta)
+        if why:
+            return Session(d, meta, None, blocked=why)
     except (OSError, ValueError) as e:
         return Session(d, meta if isinstance(meta, dict) else {}, None, blocked=f"unreadable: {type(e).__name__}")
     return Session(d, meta, state)
+
+
+def _snapshot(s: Session) -> dict:
+    """{relative path: bytes} of the committed record only: the summaries
+    1..steps, the log prefixes the commit names, its state."""
+    meta, steps = s.meta, s.meta["steps"]
+    files = {"session.json": json.dumps(meta, indent=1).encode("utf-8")}
+    for n in range(1, steps + 1):
+        files[f"summaries/{summary_name(n)}"] = (s.dir / "summaries" / summary_name(n)).read_bytes()
+    for log in ("calls", "steps"):
+        body = b""
+        if meta["logs"][log]:
+            with open(s.run / f"{log}.jsonl", "rb") as f:
+                body = f.read(meta["logs"][log])
+        files[f"{RUN}/{log}.jsonl"] = body
+    files[f"{RUN}/state.json"] = json.dumps(s.state, indent=1, ensure_ascii=False).encode("utf-8")
+    return files
+
+
+def export(root, session_id: str, out) -> Path:
+    """`<out>/<session id>/`: the session's committed record and nothing
+    else, in replay's layout, for the gate's tools; `out` must be new and
+    outside any Git checkout. Read-only, so it is safe beside a running
+    worker: a commit only appends past the lengths read, and one that prunes
+    the state being read is retried. A blocked record is refused."""
+    for _ in range(3):
+        s = load(root, session_id, tidy=False)
+        if s.blocked:
+            why = s.blocked
+            continue
+        try:
+            files = _snapshot(s)
+            break
+        except FileNotFoundError:
+            why = "changed while it was read"
+    else:
+        raise ValueError(f"session {session_id} cannot be exported: {why}")
+    d = new_output(out) / session_id
+    for rel, body in files.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        (d / rel).write_bytes(body)
+    return d
 
 
 def _save(s: Session, meta: dict):
@@ -300,11 +426,22 @@ def _mark(s: Session, status: str, reason: str) -> Outcome:
     return Outcome(status, reason)
 
 
+_SUMMARY = re.compile(r"summary-(\d+)\.md")
+
+
 def _tidy(s: Session):
-    """Derived files: older states pruned, state.json the committed state.
-    Redone before every step, so a crash just after a commit heals."""
-    name = s.meta["state"]
+    """The files on disk made the commit: log lines and summaries an
+    uncommitted step left are cut, older states pruned, state.json the
+    committed state. Done at load and before every step, so a crash on
+    either side of a commit heals without another step."""
+    name, logs = s.meta["state"], s.meta["logs"]
     try:
+        _truncate(s.run / "calls.jsonl", logs["calls"])
+        _truncate(s.run / "steps.jsonl", logs["steps"])
+        for p in (s.dir / "summaries").iterdir():
+            m = _SUMMARY.fullmatch(p.name)
+            if m and int(m.group(1)) > s.meta["steps"]:
+                p.unlink()
         for p in s.run.glob("state-*.json"):
             if p.name != name:
                 p.unlink()

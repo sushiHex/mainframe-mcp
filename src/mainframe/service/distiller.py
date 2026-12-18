@@ -32,7 +32,6 @@ from pathlib import Path
 
 from mainframe.distill import budget as budget_mod
 from mainframe.distill import session, source
-from mainframe.distill.replay import in_git_checkout
 from mainframe.distill.runner import claude_call
 from mainframe.memory.atomic import write_atomic
 from mainframe.service.scheduler import retry_cooldown
@@ -84,7 +83,7 @@ class Distiller:
     def start(self):
         # Session records hold session text: never inside a Git checkout,
         # where one `git add -A` would commit them (replay refuses the same).
-        if in_git_checkout(self.root):
+        if session.in_git_checkout(self.root):
             self._refused_why = "git_checkout"
             logger.warning("distiller not started: %s is inside a Git checkout", self.root)
             self._publish_quietly()
@@ -360,10 +359,12 @@ class Distiller:
         today = self.budget.today().isoformat()
         for s in self._sessions.values():
             counts[s.status] += 1
+            if s.blocked:            # its values failed validation: none of them is counted
+                continue
             if s.status == "active" and s.state is not None:
                 live, pending = live + len(s.state["accepted"]), pending + len(s.state["pending"])
-            if s.meta.get("step_date") == today:
-                steps += s.meta.get("steps_on_date", 0)
+            if s.meta["step_date"] == today:
+                steps += s.meta["steps_on_date"]
         remaining = self.budget.remaining()
         fault = self.budget.fault
         snap = {"mode": self.mode, "projects": list(self._projects), "initializing": not self._hydrated,

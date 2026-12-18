@@ -144,7 +144,7 @@ def test_an_old_transcript_is_read_only_once_it_grows_with_a_new_summary(tmp_pat
     env.d.run_round()
     assert taken(env) == [SIDS[0]]
     # Read from offset 0: the state is cumulative, so its first step is the first summary.
-    assert "old fact number 1" in (Path(meta_dir(env, SIDS[0])) / "summaries" / "summary-01.md").read_text("utf-8")
+    assert "old fact number 1" in (Path(meta_dir(env, SIDS[0])) / "summaries" / "summary-001.md").read_text("utf-8")
     assert meta(env, SIDS[0])["steps"] == 1
 
 
@@ -406,6 +406,21 @@ def test_a_corrupted_record_is_blocked_and_the_others_continue(tmp_path, cfg):
     assert (meta_dir(env, SIDS[0]) / "session.json").read_text(encoding="utf-8") == "{not json"
     assert env.d.status()["sessions"]["blocked"] == 1
     assert [e["session"] for e in kinds(env, "distill.blocked")] == [SIDS[0]]
+
+
+def test_a_blocked_records_values_never_break_the_status(tmp_path, cfg):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    env.d.run_round()
+    m = meta(env, SIDS[0])
+    m.update(steps_on_date="many", steps="x")                    # step_date stays today's
+    (meta_dir(env, SIDS[0]) / "session.json").write_text(json.dumps(m), encoding="utf-8")
+    env.d = distiller(env)
+    env.d.run_round()
+    st = env.d.status()
+    assert st["sessions"]["blocked"] == 1 and st["steps_today"] == 2 and st["initializing"] is False
 
 
 # --- budget ---------------------------------------------------------------

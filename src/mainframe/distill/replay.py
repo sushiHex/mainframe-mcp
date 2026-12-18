@@ -19,21 +19,6 @@ from mainframe.distill.session import CallFailed
 from mainframe.memory.atomic import write_atomic
 
 
-def in_git_checkout(path) -> bool:
-    path = Path(path).resolve()
-    return any((p / ".git").exists() for p in (path, *path.parents))
-
-
-def _new_output(out: Path) -> Path:
-    out = Path(out).resolve()
-    if in_git_checkout(out):
-        raise ValueError(f"{out} is inside a Git checkout; replay output holds session text")
-    if out.exists():
-        raise ValueError(f"{out} already exists; replay never overwrites a run")
-    out.mkdir(parents=True)
-    return out
-
-
 def _run(summaries, run_dir: Path, extract_model: str, audit_model: str, call) -> dict:
     """One fresh run with the session's own call policy and line formats; a
     run is never resumed, so it needs no commit point, and a failed call stays
@@ -69,7 +54,7 @@ def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str =
     # is read before the first call: a checkout switched mid-run must not
     # relabel the run.
     _, loop_sha256 = session.running_pin()
-    out = _new_output(out)
+    out = session.new_output(out)
     result = {}
     for t in map(Path, transcripts):
         found, _ = source.read_summaries(t)

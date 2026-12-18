@@ -106,7 +106,7 @@ def test_one_summary_per_step_each_committed_with_its_checkpoint(tmp_path):
     assert session.apply_next(s, model, b).kind == "idle"
     assert json.loads((s.dir / "session.json").read_text(encoding="utf-8"))["cursor"]["offset"] == final.offset
     assert len(model.attempts) == 6 and b.remaining() == 94
-    assert "correct-horse" not in (s.dir / "summaries" / "summary-01.md").read_text(encoding="utf-8")
+    assert "correct-horse" not in (s.dir / "summaries" / "summary-001.md").read_text(encoding="utf-8")
     assert json.loads((s.dir / "session.json").read_text(encoding="utf-8"))["steps_on_date"] == 3
 
 
@@ -182,15 +182,18 @@ class Faults:
 
 
 def run_restarting(root, t, model, b, limit=40):
-    """apply_next until idle; a crash is a restart: memory gone, disk kept."""
-    s = session.load(root, SID, "alpha", t)
+    """apply_next until idle; a crash is a restart: memory gone, disk kept.
+    Load tidies, so it crosses boundaries too, and can itself crash."""
+    s = None
     for _ in range(limit):
         try:
+            if s is None:
+                s = session.load(root, SID, "alpha", t)
+                assert not s.blocked, s.blocked
             if session.apply_next(s, model, b).kind == "idle":
                 return s
         except Crash:
-            s = session.load(root, SID, "alpha", t)
-            assert not s.blocked, s.blocked
+            s = None
     raise AssertionError("never idle")
 
 
@@ -219,6 +222,7 @@ def test_a_failure_at_any_boundary_ends_as_an_uninterrupted_run(tmp_path, monkey
         for n in (1, 2):                              # exactly one reply per pass: rebuild.py's own check
             assert [(c["summary"], c["pass"]) for c in got["replies"] if c["summary"] == n] == \
                 [(n, "extract"), (n, "audit")], (mode, k)
+        gate_check(session.export(root, SID, case / "export"))
 
 
 def test_a_transcript_replaced_past_the_checkpoint_marks_the_session_changed(tmp_path):
@@ -325,11 +329,45 @@ def shorten(s):
     (s.run / "calls.jsonl").write_bytes((s.run / "calls.jsonl").read_bytes()[:-5])
 
 
+def log_length(log, delta=None, to=None):
+    """A committed length moved: a 0 would let the next commit cut the history."""
+    def apply(s):
+        meta = json.loads((s.dir / "session.json").read_text(encoding="utf-8"))
+        meta["logs"][log] = to if to is not None else meta["logs"][log] + delta
+        (s.dir / "session.json").write_text(json.dumps(meta), encoding="utf-8")
+    return apply
+
+
+def same_length(name, old: bytes, new: bytes):
+    def apply(s):
+        body = (s.run / name).read_bytes()
+        assert old in body and len(old) == len(new)
+        (s.run / name).write_bytes(body.replace(old, new, 1))
+    return apply
+
+
+def state_value(**fields):
+    def apply(s):
+        state = json.loads((s.run / "state-01.json").read_text(encoding="utf-8"))
+        state.update(fields)
+        (s.run / "state-01.json").write_text(json.dumps(state), encoding="utf-8")
+    return apply
+
+
 @pytest.mark.parametrize("damage", [corrupt_json, edit(schema=2), edit(session=OTHER), edit(steps=2),
                                     edit(status="paused"), edit(steps=True), edit(state="state-09.json"),
                                     edit(cursor={"offset": 1, "head": "", "tail": "", "seen": []}),
                                     edit(project="beta"), edit(transcript="C:/elsewhere/t.jsonl"),
-                                    remove("state-01.json"), shorten])
+                                    remove("state-01.json"), shorten,
+                                    log_length("calls", to=0), log_length("steps", to=0),
+                                    log_length("calls", delta=-3), log_length("steps", delta=-1),
+                                    same_length("steps.jsonl", b'"summary": 1', b'"summary": 7'),
+                                    same_length("calls.jsonl", b'{"summary"', b'["summary"'),
+                                    same_length("calls.jsonl", b'"pass": "audit"', b'"pass": "xudit"'),
+                                    state_value(accepted=None), state_value(pending=[]),
+                                    state_value(seq={"A": "1", "P": 0}), state_value(retired={}),
+                                    state_value(accepted={"A001": "text"}),
+                                    edit(steps_on_date="1")])
 def test_a_damaged_record_is_blocked_kept_and_never_reinitialised(tmp_path, damage):
     root, t, s, b = new(tmp_path)
     session.apply_next(s, Model(), b)
@@ -367,6 +405,135 @@ def test_scan_reports_anything_but_sessions(tmp_path):
     (root / OTHER.upper()).mkdir()
     assert session.scan(root) == ([SID], [OTHER.upper(), "notes.txt"])
     assert session.scan(tmp_path / "none") == ([], [])
+
+
+# --- recovery at load, and the committed-only export -------------------------
+
+def crash_at_commit(monkeypatch, at_step):
+    """The process dies writing session.json for step `at_step`: after its
+    summary, state and log lines are on disk, before the commit."""
+    real, seen = session.write_atomic, []
+
+    def write(path, text):
+        if Path(path).name == "session.json" and '"steps": %d,' % at_step in text:
+            seen.append(path)
+            raise Crash("commit")
+        return real(path, text)
+    monkeypatch.setattr(session, "write_atomic", write)
+    return seen
+
+
+def test_summary_names_sort_in_summary_order(tmp_path):
+    s = source.Summary("u", "t", "x")
+    for n in (2, 11, 100):
+        session.write_summary(tmp_path, n, s, "text")
+    assert [p.name for p in sorted(tmp_path.glob("summary-*.md"))] == \
+        ["summary-002.md", "summary-011.md", "summary-100.md"]
+
+
+def test_load_cuts_what_an_uncommitted_step_left(tmp_path, monkeypatch):
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b)
+    want = {p: (s.run / p).read_bytes() for p in ("calls.jsonl", "steps.jsonl", "state.json")}
+    with monkeypatch.context() as mp:
+        assert crash_at_commit(mp, 2) is not None
+        with pytest.raises(Crash):
+            session.apply_next(s, Model(), b)
+    assert len(list((s.dir / "summaries").iterdir())) == 2          # the crash left step 2's files
+    loaded = session.load(root, SID, "alpha", t)
+    assert not loaded.blocked and loaded.meta["steps"] == 1
+    assert {p: (s.run / p).read_bytes() for p in want} == want
+    assert sorted(p.name for p in (s.dir / "summaries").iterdir()) == ["summary-001.md"]
+    assert sorted(p.name for p in s.run.glob("state-*.json")) == ["state-01.json"]
+
+
+def gate_check(d: Path) -> dict:
+    """The gate's rebuild.py and metrics.py checks, re-implemented: the
+    summaries, the step lines and the good reply pairs agree in number, and
+    replaying the recorded replies through loop.step reproduces state.json."""
+    from mainframe.distill import loop
+    texts = [p.read_text(encoding="utf-8").split("\n", 1)[1] for p in sorted((d / "summaries").glob("summary-*.md"))]
+    run = d / "run-1"
+    replies = {}
+    for c in lines(run / "calls.jsonl"):
+        if c["ok"]:
+            replies.setdefault((c["summary"], c["pass"]), []).append(c["reply"])
+    steps = len(lines(run / "steps.jsonl"))
+    assert len(texts) == steps == len(replies) // 2 and len(replies) % 2 == 0
+    state = loop.new_state()
+    for n in range(1, steps + 1):
+        ex, au = replies[(n, "extract")], replies[(n, "audit")]
+        assert len(ex) == 1 and len(au) == 1, (n, ex, au)
+        state, _ = loop.step(state, texts[n - 1], n, lambda _p, r=ex[0]: r, lambda _p, r=au[0]: r)
+    saved = json.loads((run / "state.json").read_text(encoding="utf-8"))
+    assert json.dumps(saved, sort_keys=True) == json.dumps(state, sort_keys=True)
+    return state
+
+
+def test_a_step_interrupted_before_its_commit_exports_only_what_was_committed(tmp_path, monkeypatch):
+    """The reviewer's case: step 3 dies after its log writes and before the
+    commit, and no model call is ever made again (the session is then frozen,
+    say). The export is what the gate scores."""
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b), session.apply_next(s, Model(), b)
+    with monkeypatch.context() as mp:
+        crash_at_commit(mp, 3)
+        with pytest.raises(Crash):
+            session.apply_next(s, Model(), b)
+
+    def no_call(*a, **kw):
+        raise AssertionError("no model call after the crash")
+    loaded = session.load(root, SID, "alpha", t)
+    assert session.apply_next(loaded, no_call, b, pin=("0.0", "f" * 64)).kind == "frozen"
+    out = session.export(root, SID, tmp_path / "export")
+    assert out == tmp_path / "export" / SID
+    state = gate_check(out)
+    assert len(state["accepted"]) == 2 and json.loads((out / "session.json").read_text("utf-8"))["steps"] == 2
+
+
+def test_export_reads_only_the_committed_prefix_and_never_writes(tmp_path, monkeypatch):
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b)
+    with monkeypatch.context() as mp:
+        crash_at_commit(mp, 2)
+        with pytest.raises(Crash):
+            session.apply_next(s, Model(), b)
+    before = {p: p.read_bytes() for p in s.dir.rglob("*") if p.is_file()}
+    out = session.export(root, SID, tmp_path / "export")
+    assert {p: p.read_bytes() for p in s.dir.rglob("*") if p.is_file()} == before     # the record as found
+    assert sorted(p.name for p in (out / "summaries").iterdir()) == ["summary-001.md"]
+    assert [x["summary"] for x in lines(out / "run-1" / "steps.jsonl")] == [1]
+    assert {x["summary"] for x in lines(out / "run-1" / "calls.jsonl")} == {1}
+    gate_check(out)
+
+
+@pytest.mark.parametrize("where", ["exists", "in_git", "blocked"])
+def test_export_refuses(tmp_path, where):
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b)
+    out = tmp_path / "out"
+    if where == "exists":
+        out.mkdir()
+    elif where == "in_git":
+        (tmp_path / "repo" / ".git").mkdir(parents=True)
+        out = tmp_path / "repo" / "out"
+    else:
+        corrupt_json(s)
+    with pytest.raises(ValueError):
+        session.export(root, SID, out)
+
+
+def test_the_cli_exports_a_session(tmp_path, capsys):
+    from mainframe.adapters import cli
+    mainframe_dir = tmp_path / "mf"
+    t = transcript(tmp_path / "t.jsonl")
+    s = session.create(mainframe_dir / "distill" / "sessions", SID, "alpha", t, cwd=CWD)
+    session.apply_next(s, Model(), budget_mod.Budget(tmp_path / "budget.json", 100, clock=Clock()))
+    config = {"paths": {"mainframe_dir": str(mainframe_dir)}}
+    assert cli.main(["distill", "export", SID, "--out", str(tmp_path / "x")], config=config) == 0
+    gate_check(tmp_path / "x" / SID)
+    assert cli.main(["distill", "export", SID, "--out", str(tmp_path / "x")], config=config) == 1
+    assert "refused" in capsys.readouterr().err
 
 
 def test_a_transcript_of_another_cwd_is_never_taken_up(tmp_path):
