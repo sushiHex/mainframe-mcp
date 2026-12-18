@@ -786,3 +786,45 @@ def test_an_orphan_stops_every_launch_until_the_daemon_restarts(tmp_path, cfg):
     env.d = distiller(env)                                # a restart lifts it
     env.d.run_round()
     assert meta(env, SIDS[1])["steps"] == 1 and env.d.status()["halted"] == ""
+
+
+def test_a_take_up_that_raises_skips_that_transcript_only_and_cools_down(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    real, tried = dmod.session.create, []
+
+    def create(root, sid, *a, **kw):
+        if sid == SIDS[0]:
+            tried.append(sid)
+            raise RecursionError("a record nested too deep")
+        return real(root, sid, *a, **kw)
+    monkeypatch.setattr(dmod.session, "create", create)
+    assert env.d.run_round() is True
+    assert meta(env, SIDS[1])["steps"] == 1 and tried == [SIDS[0]]
+    env.d.run_round()
+    assert tried == [SIDS[0]]                             # cooling down: not read again at once
+    env.mono.t += 10 ** 4
+    env.d.run_round()
+    assert tried == [SIDS[0]] * 2 and env.d.status()["last_error"] == "internal"
+
+
+def test_a_ledger_that_breaks_hydration_is_blocked_and_the_others_run(tmp_path, cfg, monkeypatch):
+    env = make(tmp_path, cfg)
+    env.d.run_round()
+    write(env, "alpha", SIDS[0], texts("AAA"))
+    write(env, "alpha", SIDS[1], texts("BBB"))
+    env.d.run_round()
+    real = dmod.session.load
+
+    def load(root, sid, *a, **kw):
+        if sid == SIDS[0]:
+            raise RecursionError("a ledger nested too deep")
+        return real(root, sid, *a, **kw)
+    monkeypatch.setattr(dmod.session, "load", load)
+    monkeypatch.setattr(dmod.session, "recover", load, raising=False)
+    env.d = distiller(env)
+    assert env.d.run_round() is True
+    assert meta(env, SIDS[1])["steps"] == 2 and meta(env, SIDS[0])["steps"] == 1
+    assert env.d.status()["sessions"]["blocked"] == 1

@@ -355,6 +355,14 @@ def same_length(name, old: bytes, new: bytes):
     return apply
 
 
+def deep(name):
+    """Nested past the parser's depth: json raises RecursionError, not ValueError."""
+    def apply(s):
+        path = s.dir / name if name == "session.json" else s.run / name
+        path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    return apply
+
+
 def state_value(**fields):
     def apply(s):
         state = json.loads((s.run / "state-01.json").read_text(encoding="utf-8"))
@@ -373,6 +381,9 @@ def state_value(**fields):
                                     same_length("steps.jsonl", b'"summary": 1', b'"summary": 7'),
                                     same_length("calls.jsonl", b'{"summary"', b'["summary"'),
                                     same_length("calls.jsonl", b'"pass": "audit"', b'"pass": "xudit"'),
+                                    same_length("calls.jsonl", b'"pass": "audit"', b'"pass": ["aud"]'),
+                                    same_length("calls.jsonl", b'"ok": true', b'"ok": [{}]'),
+                                    deep("session.json"), deep("state-01.json"),
                                     state_value(accepted=None), state_value(pending=[]),
                                     state_value(seq={"A": "1", "P": 0}), state_value(retired={}),
                                     state_value(accepted={"A001": "text"}),

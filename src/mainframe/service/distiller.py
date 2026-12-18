@@ -81,6 +81,8 @@ class Distiller:
         self._failures: dict[str, int] = {}
         self._deadline: dict[str, float] = {}
         self._scanned: dict[str, source.Cursor] = {}     # how far a baselined transcript's growth was read
+        self._skips: dict[str, int] = {}                 # take-ups that raised, by transcript, and until when
+        self._skip: dict[str, float] = {}
         self._projects: list[str] = []
         self._refused: set[str] = set()                  # allowlist names already logged as no project
         self._ambiguous: set[str] = set()                # session ids already reported as found twice
@@ -152,10 +154,17 @@ class Distiller:
         sizes = self._baseline(projects)
         found = source.transcripts(self.projects_dir, {n: projects[n] for n in sizes}) if sizes else {}
         live = self._unambiguous(found)
-        for sid, (name, p) in live.items():
-            if sid not in self._sessions:
-                self._take_up(sid, name, p, projects[name], sizes[name])
         now = self._clock()
+        for sid, (name, p) in live.items():
+            if sid in self._sessions or self._skip.get(_key(p), -math.inf) > now:
+                continue
+            try:
+                self._take_up(sid, name, p, projects[name], sizes[name])
+            except Exception as e:            # one transcript's defect: it cools down, the round goes on
+                n = self._skips[_key(p)] = self._skips.get(_key(p), 0) + 1
+                self._skip[_key(p)] = now + retry_cooldown(n)
+                self._last_error = "internal"
+                logger.warning("distiller take-up failed: %s", type(e).__name__)
         active = {sid for sid in live if sid in self._sessions and self._sessions[sid].status == "active"}
         # A cooldown outlives only an eligible session: no other may wake the worker.
         self._deadline = {k: v for k, v in self._deadline.items() if k in active}
@@ -259,7 +268,11 @@ class Distiller:
             self.root.mkdir(parents=True, exist_ok=True)
             self.budget.create()
         for sid in ids:
-            s = self._sessions[sid] = session.load(self.sessions_root, sid)
+            try:
+                s = session.load(self.sessions_root, sid)
+            except Exception as e:   # one ledger's defect blocks that ledger, never the worker
+                s = session.Session(self.sessions_root / sid, {}, None, blocked=f"unreadable: {type(e).__name__}")
+            self._sessions[sid] = s
             if s.blocked:            # its own values failed validation: only the directory's name is reported
                 self._emit("distill.blocked", None, session=sid, reason=s.blocked)
         self._hydrated = True
@@ -392,6 +405,7 @@ class Distiller:
             return
         self._sessions[sid] = s
         self._scanned.pop(key, None)
+        self._skips.pop(key, None), self._skip.pop(key, None)
 
     def _admit(self) -> int:
         """The next take-up's sequence number, persisted before the session is

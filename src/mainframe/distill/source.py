@@ -86,7 +86,7 @@ def cwd_of(path) -> str:
                 continue
             try:
                 cwd = json.loads(line).get("cwd")
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, RecursionError):     # nested past the parser's depth
                 continue
             if isinstance(cwd, str) and cwd:
                 return cwd
@@ -115,7 +115,7 @@ def transcripts(projects_dir, project_paths: dict) -> dict[str, list[Path]]:
                 continue
             try:
                 name = owners.get(_path(cwd_of(p)).casefold())
-            except OSError:
+            except Exception:                   # one transcript that cannot be read is skipped, never the pass
                 continue
             if name:
                 out[name].append(p)
@@ -197,7 +197,7 @@ def checkpoints(path, cursor: Cursor = Cursor()) -> tuple[list[tuple[Summary, Cu
                 continue
             try:
                 rec = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(rec, dict) or rec.get("isCompactSummary") is not True or rec.get("isSidechain"):
                 continue

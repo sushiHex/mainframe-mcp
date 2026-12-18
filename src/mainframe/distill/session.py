@@ -367,7 +367,9 @@ def _bad_logs(run: Path, meta: dict) -> str:
         return "committed lines missing or malformed"
     if [x.get("summary") for x in step_lines] != list(range(1, steps + 1)):
         return "step lines do not match the steps"
-    if not all(type(c.get("summary")) is int and 1 <= c["summary"] <= steps for c in calls):
+    # Types first: a value of the wrong type must fail here, never in the count.
+    if not all(type(c.get("summary")) is int and 1 <= c["summary"] <= steps
+               and c.get("pass") in ("extract", "audit") for c in calls):     # compared, never hashed
         return "call lines do not match the steps"
     good = Counter((c["summary"], c.get("pass")) for c in calls
                    if c.get("ok") is True and isinstance(c.get("reply"), str))
@@ -408,7 +410,7 @@ def _load(root, session_id: str, project, transcript) -> Session:
         why = _bad_logs(d / RUN, meta)
         if why:
             return Session(d, meta, None, blocked=why)
-    except (OSError, ValueError) as e:
+    except Exception as e:      # RecursionError from a deep value included: one bad ledger, never the caller
         return Session(d, meta if isinstance(meta, dict) else {}, None, blocked=f"unreadable: {type(e).__name__}")
     return Session(d, meta, state)
 

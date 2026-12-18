@@ -244,3 +244,18 @@ def test_a_linked_project_directory_is_not_followed(tmp_path):
     except OSError as e:
         pytest.skip(f"cannot create a link here: {e}")
     assert source.transcripts(projects, {"a": "C:/repos/a"}) == {"a": []}
+
+
+DEEP = "[" * 100000 + "]" * 100000           # past the parser's depth: RecursionError, not ValueError
+
+
+def test_a_record_nested_past_the_parsers_depth_is_skipped_like_any_unparsable_one(tmp_path):
+    p = write(tmp_path / "s.jsonl", [
+        '{"cwd": "C:/deep", "x": ' + DEEP + '}',
+        rec(type="user", cwd="C:/work/alpha", uuid="c0"),
+        '{"isCompactSummary": true, "uuid": "d1", "x": ' + DEEP + '}',
+        summary("u1", "first"),
+    ])
+    assert source.cwd_of(p) == "C:/work/alpha"
+    found, cursor = source.read_summaries(p)
+    assert [s.uuid for s in found] == ["u1"] and cursor.offset == p.stat().st_size
