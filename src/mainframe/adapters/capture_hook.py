@@ -275,14 +275,21 @@ def capture_segment(config: dict, event: dict, now: datetime | None = None) -> d
     if not transcript or not Path(transcript).is_file():
         return dict(out, reason="no transcript")
     sid8 = sid[:8]
-    lines, bounded = read_transcript(transcript, int(cap["max_transcript_bytes"]), _captured_through(lanes, sid8))
-    parsed = parse(lines)
-    out["session_id"] = sid8 = sid8 or parsed["session_id"][:8]
-    cwd = str(event.get("cwd") or parsed["cwd"])
+
+    def read() -> tuple[dict, bool]:
+        lines, bounded = read_transcript(transcript, int(cap["max_transcript_bytes"]), _captured_through(lanes, sid8))
+        return parse(lines), bounded
+    # An event that carries its cwd names the project before the transcript is
+    # read, so an excluded project's transcript is never loaded.
+    cwd = str(event.get("cwd") or "")
+    loaded = None if cwd else read()
+    cwd = cwd or str(loaded[0]["cwd"])
     out["project"] = project = project_for(cwd, lanes) if cwd else ADHOC_PROJECT
     # The gate, in spec order; the first hit decides.
     if any(fnmatchcase(project, g) for g in cap.get("exclude_projects") or []):
         return dict(out, reason="excluded project")
+    parsed, bounded = loaded or read()
+    out["session_id"] = sid8 = sid8 or parsed["session_id"][:8]
     title, body = extract(parsed)
     bar = 2 if event.get("reason") == "prompt_input_exit" else int(cap["min_prompts"])
     if not bounded and parsed["prompts"] < bar and not parsed["tool_uses"]:
