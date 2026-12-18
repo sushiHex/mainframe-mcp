@@ -14,7 +14,8 @@ A step writes its summary and state under new names, appends its lines, then
 rewrites session.json naming them, with the cursor just past that summary:
 that one atomic write commits it. A crash before it leaves the old commit in
 force and the summary runs again (its calls repeat, already counted by the
-budget); what a crashed commit left is cut off at the next load or step.
+budget); what a crashed commit left is cut off at the next recovery (the
+worker's, at startup) or step.
 A record that does not validate is blocked and kept as it is, never started
 again from empty: the state is cumulative.
 """
@@ -383,14 +384,19 @@ def _bad_logs(run: Path, meta: dict) -> str:
     return ""
 
 
-def load(root, session_id: str, project: str | None = None, transcript=None, tidy: bool = True) -> Session:
+def load(root, session_id: str, project: str | None = None, transcript=None) -> Session:
     """The committed record, or one marked blocked with the reason; never
-    raises for what is on disk. A blocked record is never written; a valid
-    one has what an uncommitted step left cut off at once (`tidy`), so the
-    files on disk are the commit, whether or not another step ever runs.
-    Only the worker may tidy: a reader beside it passes tidy=False."""
+    raises for what is on disk, and never writes: safe for any reader beside
+    the worker. What an uncommitted step left is simply not read."""
+    return _load(root, session_id, project, transcript)
+
+
+def recover(root, session_id: str, project: str | None = None, transcript=None) -> Session:
+    """`load`, then, for a valid record, what an uncommitted step left is cut
+    off at once, so the files on disk are the commit whether or not another
+    step ever runs. The writer's call: only the worker recovers."""
     s = _load(root, session_id, project, transcript)
-    if tidy and not s.blocked:
+    if not s.blocked:
         _tidy(s)
     return s
 
@@ -410,8 +416,8 @@ def _load(root, session_id: str, project, transcript) -> Session:
             state = json.loads((d / RUN / meta["state"]).read_text(encoding="utf-8"))
             if _bad_state(state):
                 return Session(d, meta, None, blocked="malformed state")
-            if not (d / "summaries" / summary_name(meta["steps"])).is_file():
-                return Session(d, meta, None, blocked="summary missing")
+        if not all((d / "summaries" / summary_name(n)).is_file() for n in range(1, meta["steps"] + 1)):
+            return Session(d, meta, None, blocked="summary missing")     # every one: the gate rebuilds from all
         why = _bad_logs(d / RUN, meta)
         if why:
             return Session(d, meta, None, blocked=why)
@@ -444,7 +450,7 @@ def export(root, session_id: str, out) -> Path:
     worker: a commit only appends past the lengths read, and one that prunes
     the state being read is retried. A blocked record is refused."""
     for _ in range(3):
-        s = load(root, session_id, tidy=False)
+        s = load(root, session_id)
         if s.blocked:
             why = s.blocked
             continue

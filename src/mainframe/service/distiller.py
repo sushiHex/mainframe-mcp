@@ -363,7 +363,7 @@ class Distiller:
         self._reconcile()
         for sid in ids:
             try:
-                s = session.load(self.sessions_root, sid)
+                s = session.recover(self.sessions_root, sid)
             except Exception as e:   # one ledger's defect blocks that ledger, never the worker
                 s = session.Session(self.sessions_root / sid, {}, None, blocked=f"unreadable: {type(e).__name__}")
             self._sessions[sid] = s
@@ -494,7 +494,7 @@ class Distiller:
         except session.NotOwned:              # replaced since discovery by another project's transcript
             return
         except FileExistsError:
-            s = session.load(self.sessions_root, sid)
+            s = session.recover(self.sessions_root, sid)
         except OSError:
             self._last_error = "io"
             return

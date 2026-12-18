@@ -197,7 +197,7 @@ def run_restarting(root, t, model, b, limit=40):
     for _ in range(limit):
         try:
             if s is None:
-                s = session.load(root, SID, "alpha", t)
+                s = session.recover(root, SID, "alpha", t)
                 assert not s.blocked, s.blocked
             if session.apply_next(s, model, b).kind == "idle":
                 return s
@@ -452,7 +452,7 @@ def test_summary_names_sort_in_summary_order(tmp_path):
         ["summary-002.md", "summary-011.md", "summary-100.md"]
 
 
-def test_load_cuts_what_an_uncommitted_step_left(tmp_path, monkeypatch):
+def test_recover_cuts_what_an_uncommitted_step_left(tmp_path, monkeypatch):
     root, t, s, b = new(tmp_path)
     session.apply_next(s, Model(), b)
     want = {p: (s.run / p).read_bytes() for p in ("calls.jsonl", "steps.jsonl", "state.json")}
@@ -461,7 +461,7 @@ def test_load_cuts_what_an_uncommitted_step_left(tmp_path, monkeypatch):
         with pytest.raises(Crash):
             session.apply_next(s, Model(), b)
     assert len(list((s.dir / "summaries").iterdir())) == 2          # the crash left step 2's files
-    loaded = session.load(root, SID, "alpha", t)
+    loaded = session.recover(root, SID, "alpha", t)
     assert not loaded.blocked and loaded.meta["steps"] == 1
     assert {p: (s.run / p).read_bytes() for p in want} == want
     assert sorted(p.name for p in (s.dir / "summaries").iterdir()) == ["summary-001.md"]
@@ -614,3 +614,26 @@ def test_a_new_session_records_what_it_is_bound_to(tmp_path):
     assert meta["admission"] == 0 and meta["taken_up_at"].endswith("+00:00")
     assert (meta["status"], meta["steps"], meta["cursor"]["offset"]) == ("active", 0, 0)
     assert sorted(p.name for p in root.iterdir()) == [SID]
+
+
+def test_load_never_writes_and_recover_cuts_what_an_uncommitted_step_left(tmp_path, monkeypatch):
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b)
+    with monkeypatch.context() as mp:
+        crash_at_commit(mp, 2)
+        with pytest.raises(Crash):
+            session.apply_next(s, Model(), b)
+    before = {p: p.read_bytes() for p in s.dir.rglob("*") if p.is_file()}
+    loaded = session.load(root, SID, "alpha", t)
+    assert not loaded.blocked and loaded.meta["steps"] == 1
+    assert {p: p.read_bytes() for p in s.dir.rglob("*") if p.is_file()} == before
+    recovered = session.recover(root, SID, "alpha", t)
+    assert not recovered.blocked and sorted(p.name for p in (s.dir / "summaries").iterdir()) == ["summary-001.md"]
+
+
+def test_every_committed_summary_must_exist_not_only_the_latest(tmp_path):
+    root, t, s, b = new(tmp_path)
+    session.apply_next(s, Model(), b), session.apply_next(s, Model(), b)
+    (s.dir / "summaries" / "summary-001.md").unlink()
+    assert session.load(root, SID, "alpha", t).blocked == "summary missing"
+    assert session.recover(root, SID, "alpha", t).blocked == "summary missing"
