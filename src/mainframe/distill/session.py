@@ -593,7 +593,7 @@ def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
     return _mark(s, "blocked", why) if why else None
 
 
-def apply_next(s: Session, call, budget, pin: tuple[str, str] | None = None, attempts=None) -> Outcome:
+def apply_next(s: Session, call, budget, *, pin: tuple[str, str] | None = None, attempts=None) -> Outcome:
     """Apply the next summary of the session's transcript, if any, and commit
     it. `call(model, prompt)` is `claude_call`'s shape; every attempt is
     reserved on `budget` first, then recorded by `attempts(line)` (the

@@ -173,9 +173,13 @@ class Lanes:
 
     def _resolved(self, real: str):
         """`resolve()` for a path `realpath` has already resolved: its on-disk
-        spelling, no symlink left in it."""
-        member = self._member(Path(real).as_posix()) if os.path.isfile(real) else None
-        return LaneFile(folded(real), *member) if member else None
+        spelling, no symlink left in it. The file looked at is the one the
+        stored spelling opens. `Path.is_file`, not `os.path.isfile`: before
+        Python 3.14 it raises for a file that cannot be inspected, and a rescan
+        deletes the rows of what does not resolve."""
+        c = folded(real)
+        member = self._member(real.replace("\\", "/")) if Path(c).is_file() else None
+        return LaneFile(c, *member) if member else None
 
     # ---- knowledge ----
 

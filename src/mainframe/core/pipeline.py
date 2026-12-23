@@ -173,7 +173,7 @@ class IndexPipeline:
         except Exception as e:
             logger.warning(f"rescan: reclassification scan failed ({e}); nothing forced")
             return frozenset()
-        prefix = self._capture_prefix(project)
+        prefix = "" if project is None else self._capture_prefix(project)
         return frozenset(p for p in paths if p.startswith(prefix) and declared_kind_of(p) != "session")
 
     def _rechunk_set(self, lanefiles: list, known: dict) -> tuple[frozenset, bool]:

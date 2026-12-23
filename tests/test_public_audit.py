@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -80,3 +81,33 @@ def test_shallow_history_is_refused(audit_repo):
     _git(repo, "clone", "--quiet", "--depth=1", repo.as_uri(), str(target))
     with pytest.raises(ValueError, match="shallow"):
         audit(target)
+
+
+FAKE_BATCH = """import sys
+oid = sys.stdin.readline().strip()
+reply = {reply!r}.replace("OID", oid)
+sys.stdout.buffer.write(reply.encode())
+sys.stdout.buffer.flush()
+sys.stdin.read()
+sys.exit({code})
+"""
+
+
+@pytest.mark.parametrize("reply, code", [
+    ("OID blob 3\nabc\n", 1),                       # a complete reply, then a failure
+    ("0" * 40 + " blob 3\nabc\n", 0),               # another object's content
+    ("OID blob 3\nabcd", 0),                        # no newline where the content ends
+    ("OID missing\n", 0),
+])
+def test_a_failing_git_process_is_never_a_pass(audit_repo, monkeypatch, reply, code):
+    repo, audit = audit_repo
+    main, popen = audit.__globals__["main"], subprocess.Popen
+
+    def fake(cmd, **kwargs):
+        if cmd[1] == "cat-file":
+            cmd = [sys.executable, "-c", FAKE_BATCH.format(reply=reply, code=code)]
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fake)
+    monkeypatch.chdir(repo)
+    assert main() == 2

@@ -24,7 +24,7 @@ def short_id(session_id: str) -> str:
 
 def write_capture(lanes, content: str, title: str, project, session_id: str = "", kind: str = "session",
                   captured_by: str = "capture_memory", cwd: str = "", branch: str = "", reason: str = "",
-                  through: str = "", overflow: bool = False, now: datetime | None = None) -> Path:
+                  through: str = "", now: datetime | None = None, overflow: bool = False) -> Path:
     """`overflow` files the capture where nothing indexes it (the hook, past a
     project's daily cap) instead of in the lane."""
     if kind not in KINDS:

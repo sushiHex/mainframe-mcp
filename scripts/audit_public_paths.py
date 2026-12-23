@@ -27,13 +27,13 @@ def _blob(objects: subprocess.Popen, oid: str) -> bytes:
     objects.stdin.write(oid.encode("ascii") + b"\n")
     objects.stdin.flush()
     header = objects.stdout.readline().split()      # b"<oid> blob <size>", or b"<oid> missing"
-    if len(header) != 3 or header[1] != b"blob":
+    if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"]:
         raise ValueError(f"Git could not read blob {oid}.")
     size = int(header[2])
-    data = objects.stdout.read(size + 1)[:-1]       # the content, then a newline
-    if len(data) != size:
+    data = objects.stdout.read(size + 1)            # the content, then a newline
+    if data[size:] != b"\n":
         raise ValueError(f"Git could not read blob {oid}.")
-    return data
+    return data[:size]
 
 
 def _private(path: str) -> bool:
@@ -79,6 +79,8 @@ def audit(repo: Path) -> list[str]:
                         reason = "binary content requires separate review"
                 if reason:
                     findings.append(f"{commit[:12]} {path!r}: {reason}")
+    if objects.returncode:
+        raise ValueError(f"git cat-file failed with exit code {objects.returncode}.")
     return findings
 
 

@@ -224,6 +224,34 @@ def test_a_link_into_a_non_knowledge_dir_is_not_a_knowledge_file(cfg):
     assert enumerated == {canonical(r / "docs" / "real.md")}
 
 
+def test_a_file_that_cannot_be_inspected_is_not_a_missing_file(cfg, monkeypatch):
+    """A rescan deletes the rows of what no longer resolves, so "could not
+    look" must raise. `Path.is_file` tells the two apart where Python does
+    (before 3.14); `os.path.isfile` answers False to both."""
+    note = write_md(_repo(cfg, "proj") / "docs" / "note.md", "# note\n")
+
+    def refuse(self, **_):
+        raise PermissionError(13, "Access is denied", str(self))
+
+    monkeypatch.setattr(Path, "is_file", refuse)
+    with pytest.raises(PermissionError):
+        Lanes(cfg).resolve(note)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a file name cannot hold a backslash here")
+def test_membership_is_judged_on_the_path_that_is_stored(cfg):
+    """The canonical spelling turns a backslash into a slash. Judged on its
+    own name, `docs/sub\\README.md` was a member while the path stored for it
+    was another file's: the README the lane leaves out."""
+    docs = _repo(cfg, "proj") / "docs"
+    write_md(docs / "sub" / "README.md", "# left out\n")
+    write_md(docs / "sub\\README.md", "# odd name\n")
+    write_md(docs / "no\\file.md", "# its stored path does not exist\n")
+    L = Lanes(cfg)
+    assert L.knowledge_files() == []
+    assert L.resolve(docs / "sub\\README.md") is None
+
+
 def test_a_link_within_the_project_enumerates_the_file_once(cfg):
     """Containment is about leaving the root, not about links: a link that
     stays inside still yields its target, exactly once — the canonical path is
