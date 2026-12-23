@@ -8,9 +8,12 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from embedding_probe import PROFILES, validate_snapshot
+from mainframe.core.paths import in_git_checkout
 from trial_guard import TrialSettings, WindowsResources, supervise, write_json
 
 
@@ -90,12 +93,7 @@ class VramLease:
 
 def prepare_output(path):
     path = path.resolve()
-    parent = path
-    while not parent.exists():
-        parent = parent.parent
-    result = subprocess.run(['git', '-C', str(parent), 'rev-parse', '--show-toplevel'],
-                            capture_output=True, text=True)
-    if result.returncode == 0:
+    if in_git_checkout(path):
         raise ValueError('trial output must be outside Git worktrees')
     path.mkdir(parents=True, exist_ok=False)
     return path
@@ -105,7 +103,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--preflight-only', action='store_true')
-    parser.add_argument('--candidate', choices=['nemotron', 'harrier', 'voyage'])
+    parser.add_argument('--candidate', choices=list(PROFILES))
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--manifest', type=Path, help='run retrieval instead of the short probe')
     parser.add_argument('--config', type=Path)
@@ -136,7 +134,6 @@ def main():
                       'responsiveness': 'unvalidated', 'worker_started': False}
             write_json(output / 'guard-report.json', report)
         else:
-            from embedding_probe import validate_snapshot
             from trial_worker import OwnedWorker
             if comparison:
                 from compare_models import load_manifest

@@ -4,6 +4,7 @@ The runner owns a fresh scratch directory and its child processes. Reports,
 credentials, indexes, and logs stay together outside Git; no live corpus is used.
 """
 
+from collections import Counter
 import contextlib
 import hashlib
 import json
@@ -17,9 +18,15 @@ import sys
 import threading
 import time
 
+from filelock import FileLock
 import httpx
 
 from mainframe import __version__
+from mainframe.config import deep_copy
+from mainframe.core.paths import in_git_checkout
+from mainframe.memory.atomic import write_atomic
+from mainframe.service import discovery
+from mainframe.service.events import EVENTS_DB, EventStore
 
 DOCUMENTS = {
     "recovery.md": "# Model recovery\n\nA device failure releases the old model before a replacement loads. "
@@ -76,17 +83,14 @@ def summarize(records, wall):
     `uncited` and `empty` answers completed (the latency is real) and are counted so the
     report says how citation behaved under load; `invalid` (out of scope) fails the run."""
     done = [r["seconds"] for r in records if r["outcome"] in ("ok", "uncited", "empty")]
-    overload = {}
-    for r in records:
-        if r["outcome"].startswith("http_"):
-            overload[r["outcome"][5:]] = overload.get(r["outcome"][5:], 0) + 1
-    count = lambda outcome: sum(r["outcome"] == outcome for r in records)
+    count = Counter(r["outcome"] for r in records)
     return {"requests": len(records), "completed": len(done), "wall_seconds": wall,
             "completed_per_second": len(done) / wall if wall > 0 else 0,
             "p50_seconds": percentile(done, 0.5), "p95_seconds": percentile(done, 0.95),
-            "max_seconds": max(done, default=None), "overload": overload,
-            "timeouts": count("timeout"), "uncited": count("uncited"), "empty": count("empty"),
-            "invalid": count("invalid"),
+            "max_seconds": max(done, default=None),
+            "overload": {outcome[5:]: n for outcome, n in count.items() if outcome.startswith("http_")},
+            "timeouts": count["timeout"], "uncited": count["uncited"], "empty": count["empty"],
+            "invalid": count["invalid"],
             "first_invalid": next((r["why"] for r in records if r["outcome"] == "invalid"), None),
             "errors": [r["error"] for r in records if r["outcome"] == "error"][:20]}
 
@@ -110,38 +114,27 @@ def wait_for(check, timeout, *, alive=lambda: True):
 @contextlib.contextmanager
 def daemon_session(config, log_path, timeout):
     """Own one child; always stop it, including when a validation check fails."""
-    from filelock import FileLock
-    from mainframe.service.discovery import read_discovery
-
     env = {k: v for k, v in os.environ.items() if not k.startswith("MAINFRAME_")}
     env.update(MAINFRAME_CONFIG=str(log_path.parent / "config.json"), PYTHONUNBUFFERED="1",
                PYTHONIOENCODING="utf-8")
-    client = None
-    owned = False
+    client = None                 # exists once the child has proved the endpoint is its own
     failed = False
     nonce = secrets.token_hex(16)
-    with log_path.open("w", encoding="utf-8") as log:
+    with log_path.open("w", encoding="utf-8") as log, \
+            contextlib.closing(httpx.Client(timeout=3, trust_env=False)) as prober:
         process = subprocess.Popen([sys.executable, "-u", "-m", "mainframe.adapters.validation", nonce],
                                    cwd=log_path.parent, env=env, stdout=log, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         try:
             def ready():
-                nonlocal client, owned
-                info = read_discovery(config)
+                nonlocal client
+                info = discovery.probe(config, prober)
                 # Windows venv launchers can run Python in a second process.
                 # Only this launch knows the nonce; Popen.pid need not match.
-                if not info or info.get("nonce") != nonce:
-                    return False
-                if client is None:
-                    client = httpx.Client(base_url=f"http://127.0.0.1:{info['port']}",
-                                          headers={"Authorization": "Bearer " + config["service"]["token"]},
+                if info and info["nonce"] == nonce:
+                    client = httpx.Client(base_url=discovery.base_url(info), headers=discovery.auth_headers(config),
                                           timeout=min(timeout, 600), trust_env=False)
-                try:
-                    response = client.get("/healthz", timeout=3)
-                    owned = response.status_code == 200 and response.json().get("nonce") == nonce
-                    return owned
-                except (httpx.HTTPError, ValueError):
-                    return False
+                return client
 
             wait_for(ready, min(timeout, 120), alive=lambda: process.poll() is None)
             yield client
@@ -151,15 +144,14 @@ def daemon_session(config, log_path, timeout):
         finally:
             try:
                 if process.poll() is None:
-                    require(owned, "daemon did not prove ownership of its endpoint")
+                    require(client is not None, "daemon did not prove ownership of its endpoint")
                     response = client.post("/shutdown", timeout=10)
                     response.raise_for_status()
                     require(response.json()["stopping"], "daemon did not accept shutdown")
                     process.wait(timeout=float(config["service"]["shutdown_timeout_seconds"]) + 10)
                 require(process.returncode == 0, "validation daemon exited unsuccessfully")
-                state = Path(config["paths"]["mainframe_dir"])
-                require(not (state / "daemon.json").exists(), "shutdown left a discovery record")
-                with FileLock(str(state / ".daemon.lock")).acquire(timeout=0):
+                require(not discovery.discovery_path(config).exists(), "shutdown left a discovery record")
+                with FileLock(str(discovery.lock_path(config))).acquire(timeout=0):
                     pass
             except Exception:
                 if process.poll() is None:
@@ -188,7 +180,7 @@ class ValidationRun:
         self.output = Path(output).expanduser().resolve()
         self.state = self.output / "state"
         self.project = self.output / "repos" / "validation"
-        self.config = json.loads(json.dumps(config))
+        self.config = deep_copy(config)
         self.duration, self.timeout = duration, timeout
         self.clients, self.load_seconds = sorted(set(clients)), load_seconds   # ascending, like a room filling
         self.session_factory, self.peer_factory = session_factory, independent_client
@@ -201,13 +193,11 @@ class ValidationRun:
                        "load": [], "not_observed": dict(NOT_OBSERVED)}
 
     def save(self):
-        samples = sorted(self.health_times)
+        samples = list(self.health_times)          # a snapshot: the health thread is still appending
         self.report["health"] = {"requests": len(samples), "failures": list(self.health_errors),
                                  "max_seconds": max(samples, default=0),
-                                 "p95_seconds": samples[math.ceil(len(samples) * 0.95) - 1] if samples else 0}
-        pending = self.output / "report.json.tmp"
-        pending.write_text(json.dumps(self.report, indent=2), encoding="utf-8")
-        pending.replace(self.output / "report.json")
+                                 "p95_seconds": percentile(samples, 0.95) if samples else 0}
+        write_atomic(self.output / "report.json", json.dumps(self.report, indent=2))
 
     def mark(self, name, **details):
         entry = {"name": name, "at": time.time(), **details}
@@ -216,7 +206,7 @@ class ValidationRun:
         print(json.dumps(entry), flush=True)
 
     def prepare(self):
-        if any((p / ".git").exists() for p in (self.output, *self.output.parents)):
+        if in_git_checkout(self.output):
             raise ValueError("validation output must be outside Git worktrees")
         self.output.mkdir(parents=True, exist_ok=False)
         (self.project / "docs").mkdir(parents=True)
@@ -295,16 +285,20 @@ class ValidationRun:
             require(not last["failed_count"], "indexing reported failed files")
         return status if last and status["daemon"]["queue_depth"] == 0 else None
 
+    def in_scope(self, path):
+        return path.is_relative_to(self.project) or path.is_relative_to(self.state)
+
     def search(self, query=QUERY, **options):
         started = time.monotonic()
         result = self.request("POST", "/search", json={"query": query, "response_format": "full", **options})
         require(result["results"], "synthetic search returned no results")
-        for hit in result["results"]:
-            path = Path(hit["file"]).resolve()
-            require(path.is_relative_to(self.project) or path.is_relative_to(self.state),
-                    "search returned a file outside validation scope")
+        require(all(self.in_scope(Path(hit["file"]).resolve()) for hit in result["results"]),
+                "search returned a file outside validation scope")
         self.report["searches"].append({"seconds": time.monotonic() - started, "results": len(result["results"])})
         return result["results"]
+
+    def finds(self, path, query, **options):
+        return any(Path(hit["file"]).resolve() == path for hit in self.search(query, **options))
 
     def mutation_cycle(self):
         number = self.report["mutation_cycles"]
@@ -332,11 +326,9 @@ class ValidationRun:
                                                          "project": "validation"})
         captured = Path(capture["file"]).resolve()
         require(captured.is_relative_to(self.state) and captured.is_file(), "capture escaped validation state")
-        wait_for(lambda: any(Path(h["file"]).resolve() == captured
-                             for h in self.search(f"violet diagnostic checkpoint {nonce}", include_sessions=True)),
-                 self.timeout)
-        require(not any(Path(h["file"]).resolve() == captured
-                        for h in self.search(f"violet diagnostic checkpoint {nonce}")), "capture leaked into default search")
+        query = f"violet diagnostic checkpoint {nonce}"
+        wait_for(lambda: self.finds(captured, query, include_sessions=True), self.timeout)
+        require(not self.finds(captured, query), "capture leaked into default search")
         self.report["mutation_cycles"] += 1
         self.mark("watcher and capture cycle", cycle=number + 1)
 
@@ -376,7 +368,7 @@ class ValidationRun:
             else:
                 hits = response.json().get("results", [])
                 files = [Path(h["file"]).resolve() for h in hits]
-                if not all(f.is_relative_to(self.project) or f.is_relative_to(self.state) for f in files):
+                if not all(map(self.in_scope, files)):
                     record["outcome"] = "invalid"
                     # Keep the evidence: what came back, what it resolved to, what it missed.
                     record["why"] = {"returned": [h["file"] for h in hits], "resolved": [str(f) for f in files],
@@ -454,8 +446,7 @@ class ValidationRun:
         started = time.monotonic()
         captured = Path(self.request("POST", "/capture", json={"content": body, "title": "Load probe",
                                                                "project": "validation"})["file"]).resolve()
-        wait_for(lambda: any(Path(h["file"]).resolve() == captured
-                             for h in self.search(f"crimson traffic checkpoint {nonce}", include_sessions=True)),
+        wait_for(lambda: self.finds(captured, f"crimson traffic checkpoint {nonce}", include_sessions=True),
                  self.timeout)
         capture_seconds = time.monotonic() - started
 
@@ -570,8 +561,7 @@ class ValidationRun:
                 self.observe(start + self.duration, next_change)
                 wait_for(self.indexed, self.timeout)
             self.report["observed_seconds"] = time.monotonic() - start
-            from mainframe.service.events import EventStore
-            events = EventStore(self.state / "events.db")
+            events = EventStore(self.state / EVENTS_DB)
             self.report["failed_jobs"] = events.count("job.failed")
             self.report["rescan_count"] = events.count("index.rescan")
             # One rescan per filesystem mutation at most: six per cycle, three per load probe.

@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from mainframe.core.secrets import scrub_secrets
-from mainframe.distill import loop, session, source
+from mainframe.distill import MODELS, loop, session, source
 from mainframe.distill.runner import claude_call
 from mainframe.distill.session import CallFailed
 from mainframe.memory.atomic import write_atomic
@@ -45,8 +45,8 @@ def _run(summaries, run_dir: Path, extract_model: str, audit_model: str, call) -
             "cost_usd": round(cost, 4), "error": error}
 
 
-def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str = "haiku",
-           audit_model: str = "sonnet", call=None, echo=lambda line: None) -> dict:
+def replay(transcripts, out, runs: int = 1, first: int = 0, extract_model: str = MODELS[0],
+           audit_model: str = MODELS[1], call=None, echo=lambda line: None) -> dict:
     """{session: {"summaries": n, "runs": [per-run result]}}; see the module doc."""
     call = call or claude_call
     # The prompt version names the prompts; the loop's source names every rule

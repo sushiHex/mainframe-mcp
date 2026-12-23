@@ -13,11 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from mainframe.config import load_config
 from mainframe.core.hashing import file_hash
-from mainframe.core.paths import canonical
+from mainframe.core.paths import canonical, dir_prefix
 from mainframe.memory.lanes import Lanes
 
 
-def _v1_entries(manifest_path: Path) -> dict:
+def v1_entries(manifest_path) -> dict:
+    """{canonical path: content hash} of a v1 manifest's non-session files."""
     data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     out = {}
     for k, v in data.get("files", {}).items():
@@ -29,7 +30,7 @@ def _v1_entries(manifest_path: Path) -> dict:
 
 
 def compare(config: dict, manifest_path: Path):
-    v1 = _v1_entries(manifest_path)
+    v1 = v1_entries(manifest_path)
     v2 = {}
     for lf in Lanes(config).knowledge_files():
         try:
@@ -63,7 +64,7 @@ def main():
         tag = "(deleted since manifest)" if not Path(p).exists() else "(present on disk — scanner gap!)"
         print(f"MISSING {tag} {p}")
     if extra:
-        repos = canonical(config["paths"]["repos_dir"]).rstrip("/") + "/"
+        repos = dir_prefix(config["paths"]["repos_dir"])
         by_project = Counter(
             p[len(repos):].split("/", 1)[0] if p.startswith(repos) else "_other" for p in extra)
         print(f"EXTRA: {len(extra)} files not in the v1 manifest (informational — top 10 projects):")

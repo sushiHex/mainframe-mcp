@@ -7,8 +7,6 @@ ever reads an excluded or foreign transcript, never two children at once,
 every reserved call is in the ledger, every eligible session advances, and
 the day-14 export rebuilds under the gate's check."""
 import json
-import shutil
-import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,7 +16,9 @@ from mainframe.distill import session, source
 from mainframe.memory.lanes import Lanes
 from mainframe.service.distiller import Distiller
 from mainframe.service.events import EventStore
-from v2.test_distill_session import Crash, Model, gate_check, rec
+from v2.fakes import Mono
+from v2.helpers import accounted, ledger, rec
+from v2.test_distill_session import Crash, Model, gate_check
 
 DAYS, ROUNDS, LIMIT = 14, 6, 6                       # six calls a day: three steps, then polling a spent day
 FORBIDDEN = ("SECRETPROJ", "FOREIGNCWD", "OTHERPROJ", "OLDMARK", "DUPCOPY")
@@ -65,23 +65,8 @@ class Calls:
             self.live -= 1
 
 
-class Mono:
-    def __init__(self):
-        self.t = 1000.0
-
-    def __call__(self):
-        return self.t
-
-
-@pytest.fixture
-def pdir():
-    root = Path(tempfile.mkdtemp(prefix="cp"))        # short: the encoded names spell out the long repos path
-    yield root / "p"
-    shutil.rmtree(root, ignore_errors=True)
-
-
-def test_fourteen_days_of_shadow_work(tmp_path, cfg, pdir, monkeypatch):
-    sim, calls, mono = Sim(), Calls(), Mono()
+def test_fourteen_days_of_shadow_work(tmp_path, cfg, projects_dir, monkeypatch):
+    sim, calls, mono, pdir = Sim(), Calls(), Mono(), projects_dir
     monkeypatch.setattr(session, "_now", sim.now)
     repos = Path(cfg["paths"]["repos_dir"])
     for p in ("alpha", "beta", "gamma", "secret"):
@@ -118,15 +103,6 @@ def test_fourteen_days_of_shadow_work(tmp_path, cfg, pdir, monkeypatch):
         for _ in range(n):
             d.run_round()
             mono.t += 600                               # ten minutes between rounds: cooldowns expire
-
-    def ledger():
-        return [json.loads(x) for x in (distill / "attempts.jsonl").read_text("utf-8").splitlines()]
-
-    def accounted():
-        b = json.loads((distill / "budget.json").read_text("utf-8"))
-        want = {f"{b['date']}#{k}" for k in range(1, b["calls"] + 1)}
-        have = {x["reservation"] for x in ledger() if str(x.get("reservation")).startswith(b["date"] + "#")}
-        return b, want, have
 
     transcript(90, "alpha", "OLDMARK", 3)               # there before the project was enabled
     spent_days = 0
@@ -177,7 +153,7 @@ def test_fourteen_days_of_shadow_work(tmp_path, cfg, pdir, monkeypatch):
             assert b'"pass": "audit"' in body
             calls_log.write_bytes(body.replace(b'"pass": "audit"', b'"pass": ["aud"]', 1))
             gamma_steps = json.loads((distill / "sessions" / sid(3) / "session.json").read_text("utf-8"))["steps"]
-        b, want, have = accounted()
+        b, want, have = accounted(distill)
         # The stored day moves on its first reservation: a day with no call keeps the last one.
         assert b["date"] <= sim.day.isoformat() and want == have, (day, want ^ have)
         spent_days += b["date"] == sim.day.isoformat() and b["calls"] == LIMIT
@@ -189,7 +165,7 @@ def test_fourteen_days_of_shadow_work(tmp_path, cfg, pdir, monkeypatch):
     assert not [p for p in calls.prompts for mark in FORBIDDEN if mark in p]
     assert sorted(p.name for p in (distill / "sessions").iterdir()) == [sid(n) for n in (1, 2, 3, 4, 5, 6)]
     # Every launched call has its reservation line; the torn one was recorded at restart.
-    log = ledger()
+    log = ledger(distill)
     assert len([x for x in log if "reserved_at" in x]) == len(calls.prompts)
     assert [x for x in log if x.get("outcome") == "unrecorded"] and spent_days >= 3
     # Reported once per daemon run that sees it, never bound.

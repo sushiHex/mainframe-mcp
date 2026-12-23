@@ -12,7 +12,6 @@ def _legacy_embedder(batch_size):
     emb._use_manual = False
     emb.encoding = None  # legacy Sentence Transformers path: model.encode
     emb.batch_size = batch_size
-    emb._safe_batch = 64  # grid cap (irrelevant here; > batch_size)
     return emb
 
 

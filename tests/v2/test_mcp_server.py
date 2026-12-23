@@ -8,35 +8,19 @@ from starlette.testclient import TestClient
 
 from mainframe import __version__
 from mainframe.adapters.mcp_server import build_mcp, mount
-from mainframe.app import Mainframe
-from mainframe.service.events import EventStore
-from v2.fakes import fake_models
-from v2.helpers import write_md
-
-HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-
-
-def rpc(client, path, method, params=None, id=1):
-    r = client.post(path, content=json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}}),
-                    headers=HEADERS)
-    assert r.status_code == 200, r.text
-    return r.json()
+from v2.fakes import fake_app
+from v2.helpers import BASE, HEADERS, call, rpc, searchable_doc
 
 
 def _client(cfg, store, tmp_path):
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     app.submit("rescan")
     full, ro = build_mcp(app)
-    # MCPServer's default transport security (DNS-rebinding protection) allows
-    # only Host headers of the form "127.0.0.1:<port>" (httpx normalizes away
-    # a bare default-port URL's port, so a portless base_url produces a Host
-    # header of "127.0.0.1" and is rejected with 421) — give TestClient an
-    # explicit, if fictitious, port so its Host header matches.
     # follow_redirects=False: every MCP request is a POST, and the Python MCP
     # SDK's httpx client does not follow redirects by default either — the
     # bare "/mcp" and "/mcp/ro" paths below must work with NO redirect.
-    return TestClient(mount(full, ro), base_url="http://127.0.0.1:8420", follow_redirects=False), app
+    return TestClient(mount(full, ro), base_url=BASE, follow_redirects=False), app
 
 
 def test_tool_lists_and_annotations(cfg, store, tmp_path):
@@ -63,13 +47,11 @@ def test_capture_description_says_kind_decision_is_default_searchable(cfg, store
 def test_detailed_search_of_a_published_capture_carries_source_type_decision(cfg, store, tmp_path):
     c, app = _client(cfg, store, tmp_path)
     with c:
-        info = json.loads(rpc(c, "/mcp", "tools/call", {"name": "capture", "arguments": {
-            "content": "## Decisions\nzebraquartz is the chosen cache.", "title": "cache", "project": "p",
-            "kind": "decision"}})["result"]["content"][0]["text"])
+        info = call(c, "/mcp", "capture", content="## Decisions\nzebraquartz is the chosen cache.", title="cache",
+                    project="p", kind="decision")
         assert "type: decision" in Path(info["file"]).read_text(encoding="utf-8")
         app.submit("rescan")
-        out = json.loads(rpc(c, "/mcp", "tools/call", {"name": "search", "arguments": {
-            "query": "zebraquartz chosen cache", "response_format": "detailed"}})["result"]["content"][0]["text"])
+        out = call(c, "/mcp", "search", query="zebraquartz chosen cache", response_format="detailed")
         hit = [r for r in out["results"] if r["file"].endswith(Path(info["file"]).name.lower())]
         assert hit and hit[0]["source_type"] == "decision"
 
@@ -77,19 +59,16 @@ def test_detailed_search_of_a_published_capture_carries_source_type_decision(cfg
 def test_search_status_maintain_over_mcp(cfg, store, tmp_path):
     c, app = _client(cfg, store, tmp_path)
     with c:
-        res = rpc(c, "/mcp", "tools/call", {"name": "search", "arguments": {"query": "qwen3 reranker"}})["result"]
-        payload = json.loads(res["content"][0]["text"])
+        payload = call(c, "/mcp", "search", query="qwen3 reranker")
         assert payload["reranked"] is True and payload["results"][0]["file"].endswith("a.md")
-        st = json.loads(rpc(c, "/mcp/ro", "tools/call", {"name": "status", "arguments": {}})["result"]["content"][0]["text"])
+        st = call(c, "/mcp/ro", "status")
         assert st["index"]["rows"] == 1
-        rep = json.loads(rpc(c, "/mcp", "tools/call", {"name": "maintain", "arguments": {"action": "index"}})["result"]["content"][0]["text"])
+        rep = call(c, "/mcp", "maintain", action="index")
         assert rep["unchanged"] == 1
-        bad = json.loads(rpc(c, "/mcp", "tools/call", {"name": "maintain", "arguments": {"action": "explode"}})["result"]["content"][0]["text"])
+        bad = call(c, "/mcp", "maintain", action="explode")
         assert "guidance" in bad
         # an unsafe project is refused on this surface too.
-        unsafe = json.loads(rpc(c, "/mcp", "tools/call", {"name": "maintain",
-                                                          "arguments": {"action": "rescan", "project": "../x"}})
-                            ["result"]["content"][0]["text"])
+        unsafe = call(c, "/mcp", "maintain", action="rescan", project="../x")
         assert unsafe["error"] and unsafe["guidance"]
 
 
@@ -98,7 +77,7 @@ def test_ro_mount_refuses_mutations_and_capture_writes(cfg, store, tmp_path):
     with c:
         out = rpc(c, "/mcp/ro", "tools/call", {"name": "maintain", "arguments": {"action": "rescan"}})
         assert out["result"]["isError"] is True
-        info = json.loads(rpc(c, "/mcp", "tools/call", {"name": "capture", "arguments": {"content": "## Summary\nx", "title": "t", "project": "p"}})["result"]["content"][0]["text"])
+        info = call(c, "/mcp", "capture", content="## Summary\nx", title="t", project="p")
         assert Path(info["file"]).exists()
         # provenance says which surface wrote it.
         assert "captured_by: capture_memory" in Path(info["file"]).read_text(encoding="utf-8")
@@ -188,12 +167,12 @@ def test_a_tool_failure_reaches_the_client_with_its_remedy(cfg, store, tmp_path,
 def test_mount_runs_extra_routes_and_hooks(cfg, store, tmp_path):
     """The ONE lifespan serves the daemon's extra routes and runs its hooks —
     and `on_shutdown` still runs when `on_startup` blows up half-way."""
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+    app = fake_app(cfg, store, tmp_path)
     calls = []
     full, ro = build_mcp(app)
     mounted = mount(full, ro, extra_routes=[Route("/ping", lambda request: JSONResponse({"pong": True}))],
                     on_startup=lambda: calls.append("startup"), on_shutdown=lambda: calls.append("shutdown"))
-    with TestClient(mounted, base_url="http://127.0.0.1:8420") as c:
+    with TestClient(mounted, base_url=BASE) as c:
         assert c.get("/ping").json() == {"pong": True}
         assert calls == ["startup"]
     assert calls == ["startup", "shutdown"]
@@ -208,7 +187,7 @@ def test_mount_runs_extra_routes_and_hooks(cfg, store, tmp_path):
     failing = mount(full2, ro2, on_startup=boom, on_shutdown=lambda: boom_calls.append("shutdown"))
     # The session manager's anyio task group re-raises as an ExceptionGroup.
     with pytest.raises(BaseExceptionGroup) as excinfo:
-        with TestClient(failing, base_url="http://127.0.0.1:8420"):
+        with TestClient(failing, base_url=BASE):
             pass
     assert excinfo.group_contains(RuntimeError, match="startup exploded")
     assert boom_calls == ["startup", "shutdown"]

@@ -150,13 +150,10 @@ class Embedder:
         return last_hidden_states[
             torch.arange(batch_size, device=last_hidden_states.device), sequence_lengths]
 
-    def embed(self, texts: list[str], batch_size: int | None = None) -> list[list[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        # Clip even an explicit caller batch_size to the grid-safe cap.
-        bs = batch_size or self.batch_size
-        if not self.encoding:
-            bs = min(bs, self._safe_batch)
+        bs = self.batch_size
         try:
             return self._embed_at(texts, bs)
         except torch.cuda.OutOfMemoryError:
@@ -226,10 +223,7 @@ class Embedder:
                 return self.model.encode_query(
                     [query], show_progress_bar=False, normalize_embeddings=True, convert_to_tensor=True,
                     **({'prompt_name': prompt} if prompt else {})).float().cpu().tolist()[0]
-        category = self._classify_query(query)
-        prefix = self.CATEGORY_PREFIXES.get(category) or self.query_prefix
-        if category == "general":
-            prefix = self.query_prefix
+        prefix = self.CATEGORY_PREFIXES[self._classify_query(query)] or self.query_prefix
         text = f"{prefix}{query}" if prefix else query
         return self.embed([text])[0]
 

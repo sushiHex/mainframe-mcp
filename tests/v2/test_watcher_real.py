@@ -10,23 +10,14 @@ CREATE and a DELETE both land in the dirty set.
 Marked `slow` so it can be deselected (`-m "not slow"`); it stays in the
 default run and is bounded by a 3 s deadline.
 """
-import time
 from pathlib import Path
 
 import pytest
 
 from mainframe.service.watcher import Invalidation, Watcher
+from v2.helpers import wait_for
 
 DEADLINE_SECONDS = 3.0
-
-
-def _wait_for(predicate, deadline: float = DEADLINE_SECONDS):
-    end = time.monotonic() + deadline
-    while time.monotonic() < end:
-        if predicate():
-            return True
-        time.sleep(0.02)
-    return predicate()
 
 
 @pytest.mark.slow
@@ -41,11 +32,11 @@ def test_a_real_observer_delivers_creates_and_deletes(tmp_path):
         assert w.alive
         f = tmp_path / "a.md"
         f.write_text("# a\n", encoding="utf-8")
-        assert _wait_for(lambda: any(Path(p).name == "a.md" for p in _peek(seen))), \
+        assert wait_for(lambda: any(Path(p).name == "a.md" for p in _peek(seen)), DEADLINE_SECONDS), \
             "the create event never reached the invalidation"
         seen.take_paths()
         f.unlink()
-        assert _wait_for(lambda: any(Path(p).name == "a.md" for p in _peek(seen))), \
+        assert wait_for(lambda: any(Path(p).name == "a.md" for p in _peek(seen)), DEADLINE_SECONDS), \
             "the delete event never reached the invalidation"
     finally:
         w.stop()

@@ -125,11 +125,10 @@ class Watcher:
         self._factory = observer_factory or _default_observer_factory
         self._observer = None
 
-    def _resolve_roots(self) -> list:
+    def _resolve_roots(self):
         src = self._roots_source
         self.roots = [Path(r) for r in (src() if callable(src) else src)]
         self._root_strs = {str(r) for r in self.roots}
-        return self.roots
 
     def on_event(self, src_path, dest_path=None, is_directory: bool = False):
         try:

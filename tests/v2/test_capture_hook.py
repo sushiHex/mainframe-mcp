@@ -148,6 +148,25 @@ def test_project_from_cwd_else_adhoc_and_exclude_projects(cfg, repo, tmp_path):
     assert r == {"decision": "skip", "project": "proj", "session_id": "s3", "reason": "excluded project"}
 
 
+def test_excluded_project_transcript_is_never_read_when_the_event_has_cwd(cfg, repo, tmp_path, monkeypatch):
+    cfg["capture"]["exclude_projects"] = ["pr*"]
+
+    def boom(*a, **k):
+        raise AssertionError("the transcript of an excluded project was read")
+    monkeypatch.setattr(se, "read_transcript", boom)
+    r = se.capture_segment(cfg, event(tmp_path, REAL, str(repo), session_id="s4"), now=NOW)
+    assert r == {"decision": "skip", "project": "proj", "session_id": "s4", "reason": "excluded project"}
+
+
+def test_excluded_project_found_in_the_transcript_when_the_event_has_no_cwd(cfg, repo, tmp_path):
+    cfg["capture"]["exclude_projects"] = ["pr*"]
+    t = [dict(e, cwd=str(repo)) for e in REAL]                        # the cwd lives only in the transcript
+    ev = event(tmp_path, t, "")
+    del ev["cwd"]
+    r = se.capture_segment(cfg, ev, now=NOW)
+    assert r == {"decision": "skip", "project": "proj", "session_id": SID[:8], "reason": "excluded project"}
+
+
 def test_skips_when_the_agent_captured_this_session_itself(cfg, repo, tmp_path):
     # (a) a main-thread Mainframe capture that succeeded, with nothing after it
     call = assistant("saving", tool="mcp__mainframe__capture")
@@ -278,7 +297,7 @@ def test_daily_cap_diverts_to_overflow_never_drops(cfg, repo, tmp_path):
     r = se.capture_segment(cfg, event(tmp_path, REAL, str(repo)), now=NOW)
     assert r["decision"] == "overflow" and Path(r["path"]).parent == L.overflow_dir("proj")
     assert EventStore(tmp_path / "mainframe" / "events.db").recent(1)[0]["detail"]["overflow"] is True
-    assert Path(r["path"]).name not in {Path(f.path).name for f in L.capture_files("proj")}   # not a lane member
+    assert Path(r["path"]).name not in {Path(f.path).name for f in L.capture_files()}   # not a lane member
 
 
 def test_oversize_transcript_reads_head_and_tail_and_fails_open(cfg, repo, tmp_path):
@@ -510,7 +529,7 @@ def test_oversize_segment_is_bounded_from_the_segment_head_not_the_file_head(tmp
 def test_hook_imports_stay_light_because_session_end_times_out_at_1_5_seconds():
     code = ("import sys\n"
             "import mainframe.adapters.cli, mainframe.adapters.capture_hook\n"
-            "heavy = ['lancedb', 'pyarrow', 'torch', 'sentence_transformers', 'mcp',\n"
+            "heavy = ['lancedb', 'pyarrow', 'torch', 'sentence_transformers', 'mcp', 'httpx', 'urllib.request',\n"
             "         'mainframe.service.daemon', 'mainframe.core.store']\n"
             "bad = [m for m in heavy if m in sys.modules]\n"
             "assert not bad, bad\n")

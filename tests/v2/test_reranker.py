@@ -13,7 +13,7 @@ def test_backend_detection():
 def test_pair_text_bounds_query_but_leaves_document_for_token_budget():
     t = rr.qwen3_pair_text("q" * 2000, "d" * 5000, "inst")
     assert t.startswith("<Instruct>: inst\n<Query>: ") and "<Document>: " in t
-    assert t.count("q") == rr._QWEN3_QUERY_CHAR_CLAMP and t.count("d") == 5000
+    assert t.count("q") == 1000 and t.count("d") == 5000
 
 
 def test_pair_text_comes_from_the_qwen_helper():
@@ -40,7 +40,6 @@ def test_score_qwen3_retries_per_item_on_oom():
     import torch
 
     r = rr.Reranker.__new__(rr.Reranker)
-    r._quantized = False
     r.instruction = "i"
     r._yes_id, r._no_id = 0, 1
     calls = []

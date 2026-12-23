@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import time
 import types
@@ -13,7 +12,7 @@ from mainframe.memory.lanes import Lanes
 from mainframe.service.events import EventStore
 from v2.conftest import FakeEmbedder
 from v2.fakes import fake_models
-from v2.helpers import write_md
+from v2.helpers import link_dir, write_md
 
 
 def _pipe(cfg, store, tmp_path):
@@ -176,14 +175,7 @@ def test_a_linked_dir_cannot_put_one_doc_in_both_todo_and_vanished(cfg, store, t
     write_md(r / "src" / "x.md", "# not knowledge\n")
     write_md(r / "docs" / "real.md", "# knowledge\n")
     link = r / "docs" / "vendor"
-    try:
-        import _winapi
-        _winapi.CreateJunction(str(r / "src"), str(link))
-    except (ImportError, AttributeError, OSError):
-        try:
-            os.symlink(r / "src", link, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            pytest.skip("cannot create a directory link here")
+    link_dir(r / "src", link)
 
     pipe = _pipe(cfg, store, tmp_path)
     assert pipe.rescan().upserted_rows == 1
@@ -286,9 +278,9 @@ def test_only_the_embedding_runs_under_the_lock(cfg, store, tmp_path):
             super().__init__(dim)
             self.embed_calls = []
 
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             self.embed_calls.append(list(texts))
-            return super().embed(texts, batch_size)
+            return super().embed(texts)
 
     recording = _LoggingRecordingModels(FakeEmbedder(dim=64))
     pipe = IndexPipeline(Lanes(cfg), store, recording, cfg, EventStore(tmp_path / "ev2.db"))
@@ -313,8 +305,7 @@ def _flaky_models(cfg, exc, fail_on):
     chunk containing `fail_on`. Only that instance is sick, so RELOADING is the
     only thing that can make the batch finish — which is exactly the claim
     under test."""
-    from mainframe.core.models import Models
-    from v2.conftest import FakeEmbedder, FakeReranker
+    from v2.conftest import FakeEmbedder
 
     loads = []
 
@@ -323,18 +314,17 @@ def _flaky_models(cfg, exc, fail_on):
             super().__init__(dim=64)
             self.sick = sick
 
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             if self.sick and any(fail_on in t for t in texts):
                 self.sick = False
                 raise exc
-            return super().embed(texts, batch_size)
+            return super().embed(texts)
 
     def _load(_cfg):
         loads.append(1)
         return Flaky(sick=len(loads) == 1)
 
-    return Models(cfg, embedder_factory=_load,
-                  reranker_factory=lambda c: FakeReranker(top_k=3)), loads
+    return fake_models(cfg, embedder_factory=_load), loads
 
 
 def test_a_device_fault_mid_batch_reloads_and_the_batch_completes(cfg, store, tmp_path):
@@ -386,9 +376,7 @@ def test_a_model_load_failure_fails_the_job_not_the_document(cfg, store, tmp_pat
     models` exercises through the daemon; this test exercises it directly
     through the pipeline, including the OOM case `is_device_failure` is
     documented to exclude — the one case a reload genuinely cannot fix."""
-    from mainframe.core.indexer import EmbedderUnavailable
-    from mainframe.core.models import Models
-    from v2.conftest import FakeReranker
+    from mainframe.core.device import ModelUnavailable
 
     r = Path(cfg["paths"]["repos_dir"]) / "p"
     a = write_md(r / "docs" / "a.md", "# a\n\nalpha text here.\n")
@@ -396,10 +384,10 @@ def test_a_model_load_failure_fails_the_job_not_the_document(cfg, store, tmp_pat
     for message in ("no weights on disk", "CUDA out of memory"):
         def _dead_factory(_cfg, message=message):
             raise RuntimeError(message)
-        models = Models(cfg, embedder_factory=_dead_factory, reranker_factory=lambda c: FakeReranker(top_k=3))
+        models = fake_models(cfg, embedder_factory=_dead_factory)
         pipe = IndexPipeline(Lanes(cfg), store, models, cfg, EventStore(tmp_path / "ev.db"))
 
-        with pytest.raises(EmbedderUnavailable, match=message):
+        with pytest.raises(ModelUnavailable, match=message):
             pipe.index([str(a)])
         assert store.ledger() == {}, "a load failure must not look like a successfully-processed file"
 
@@ -530,13 +518,7 @@ def _session_era_capture(cfg, store, tmp_path, monkeypatch, body="healme body te
 
 def test_a_rescan_reindexes_a_capture_whose_rows_predate_its_kind(cfg, store, tmp_path, monkeypatch):
     cap = _session_era_capture(cfg, store, tmp_path, monkeypatch)
-    calls = []
-    real = FakeEmbedder.embed
-
-    def counting(self, texts, *a, **kw):
-        calls.append(list(texts))
-        return real(self, texts, *a, **kw)
-    monkeypatch.setattr(FakeEmbedder, "embed", counting)
+    calls = _counting_embeds(monkeypatch)
     pipe = _pipe(cfg, store, tmp_path)
     rep = pipe.rescan()
     assert rep.unchanged == 0 and rep.upserted_rows > 0 and not rep.failed
@@ -586,13 +568,7 @@ def test_a_failed_reclassification_scan_forces_nothing_and_prunes_on(cfg, store,
         m.setattr(store, "session_capture_paths", _raises_scan)
         assert pipe.rescan().upserted_rows == 2                          # the docs; the capture is not forced
         gone.unlink()
-        calls = []
-        real = FakeEmbedder.embed
-
-        def counting(self, texts, *a, **kw):
-            calls.append(list(texts))
-            return real(self, texts, *a, **kw)
-        m.setattr(FakeEmbedder, "embed", counting)
+        calls = _counting_embeds(m)
         rep = pipe.rescan()
         assert rep.prune_skipped is False and rep.deleted_docs == 1 and not rep.failed
         assert calls == [] and _kinds(store)[canonical(cap)] == {"session"}       # forced nothing
@@ -604,15 +580,7 @@ def test_a_failed_reclassification_scan_forces_nothing_and_prunes_on(cfg, store,
 
 def test_a_forced_doc_that_fails_keeps_its_rows_and_heals_next_rescan(cfg, store, tmp_path, monkeypatch):
     cap = _session_era_capture(cfg, store, tmp_path, monkeypatch, body="flaky body text here.")
-    real = FakeEmbedder.embed
-    armed = [True]
-
-    def flaky(self, texts, *a, **kw):
-        if armed and any("flaky body" in t for t in texts):
-            armed.clear()                                          # raise once, scoped to this doc's text
-            raise RuntimeError("synthetic embed failure")
-        return real(self, texts, *a, **kw)
-    monkeypatch.setattr(FakeEmbedder, "embed", flaky)
+    _embed_fails_once_on(monkeypatch, "flaky body")
     pipe = _pipe(cfg, store, tmp_path)
     rep = pipe.rescan()
     assert [f["file"] for f in rep.failed] == [canonical(cap)] and "synthetic embed failure" in rep.failed[0]["error"]
@@ -635,7 +603,7 @@ def _retractable(cfg, store, tmp_path, project="p"):
 
 
 def _retract(lanes, cap, project="p"):
-    q = lanes.quarantine_dir(project)
+    q = lanes.capture_dir(project) / "quarantine"
     q.mkdir(parents=True, exist_ok=True)
     return Path(shutil.move(str(cap), str(q / cap.name)))
 
@@ -707,13 +675,7 @@ def test_a_missing_repos_dir_prunes_a_capture_that_vanished_at_prepare(cfg, stor
 def test_a_rescan_of_another_project_does_not_heal_this_projects_capture(cfg, store, tmp_path, monkeypatch):
     """Pin: _reclassify's project prefix keeps rescan("q") from re-embedding p's capture."""
     cap = _session_era_capture(cfg, store, tmp_path, monkeypatch)
-    calls = []
-    real = FakeEmbedder.embed
-
-    def counting(self, texts, *a, **kw):
-        calls.append(list(texts))
-        return real(self, texts, *a, **kw)
-    monkeypatch.setattr(FakeEmbedder, "embed", counting)
+    calls = _counting_embeds(monkeypatch)
     pipe = _pipe(cfg, store, tmp_path)
     pipe.rescan("q")
     assert calls == [] and _kinds(store) == {canonical(cap): {"session"}}
@@ -777,6 +739,19 @@ def _counting_embeds(monkeypatch) -> list:
         return real(self, texts, *a, **kw)
     monkeypatch.setattr(FakeEmbedder, "embed", counting)
     return calls
+
+
+def _embed_fails_once_on(monkeypatch, marker: str):
+    """The first embed of a text carrying `marker` raises; every other call is real."""
+    real = FakeEmbedder.embed
+    armed = [True]
+
+    def flaky(self, texts, *a, **kw):
+        if armed and any(marker in t for t in texts):
+            armed.clear()
+            raise RuntimeError("synthetic embed failure")
+        return real(self, texts, *a, **kw)
+    monkeypatch.setattr(FakeEmbedder, "embed", flaky)
 
 
 def _two_docs_under_the_old_chunker(cfg, store, tmp_path, monkeypatch):
@@ -858,15 +833,7 @@ def test_a_failed_comparison_scan_forces_nothing_keeps_the_revision_and_prunes_o
 def test_a_forced_doc_that_fails_leaves_the_revision_unrecorded_and_retries(cfg, store, tmp_path, monkeypatch):
     from mainframe.core.chunker import CHUNKER_REVISION
     fenced, _plain = _two_docs_under_the_old_chunker(cfg, store, tmp_path, monkeypatch)
-    real = FakeEmbedder.embed
-    armed = [True]
-
-    def flaky(self, texts, *a, **kw):
-        if armed and any("pip install foo" in t for t in texts):
-            armed.clear()
-            raise RuntimeError("synthetic embed failure")
-        return real(self, texts, *a, **kw)
-    monkeypatch.setattr(FakeEmbedder, "embed", flaky)
+    _embed_fails_once_on(monkeypatch, "pip install foo")
     pipe = _pipe(cfg, store, tmp_path)
     rep = pipe.rescan()
     assert [f["file"] for f in rep.failed] == [canonical(fenced)]

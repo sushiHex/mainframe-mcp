@@ -21,6 +21,21 @@ def _git(repo: Path, *args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=repo)
 
 
+def _blob(objects: subprocess.Popen, oid: str) -> bytes:
+    """One blob from a running `git cat-file --batch`: a process per blob made
+    the audit take many minutes on Windows."""
+    objects.stdin.write(oid.encode("ascii") + b"\n")
+    objects.stdin.flush()
+    header = objects.stdout.readline().split()      # b"<oid> blob <size>", or b"<oid> missing"
+    if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"]:
+        raise ValueError(f"Git could not read blob {oid}.")
+    size = int(header[2])
+    data = objects.stdout.read(size + 1)            # the content, then a newline
+    if data[size:] != b"\n":
+        raise ValueError(f"Git could not read blob {oid}.")
+    return data[:size]
+
+
 def _private(path: str) -> bool:
     lowered = path.casefold()
     name = PurePosixPath(lowered).name
@@ -36,32 +51,36 @@ def audit(repo: Path) -> list[str]:
     if not commits:
         raise ValueError("No committed history to audit; commit locally before publishing.")
     findings, seen, blobs = [], set(), {}
-    for commit in commits:
-        for entry in filter(None, _git(repo, "ls-tree", "-rz", commit).split(b"\0")):
-            meta, raw_path = entry.split(b"\t", 1)
-            mode, kind, oid = meta.decode("ascii").split()
-            path = raw_path.decode("utf-8")
-            key = (path, mode, kind, oid)
-            if key in seen:
-                continue
-            seen.add(key)
-            reason = None
-            if _private(path):
-                reason = "private-by-policy path"
-            elif kind != "blob" or mode not in ("100644", "100755"):
-                reason = "symlink or submodule requires separate review"
-            else:
-                if oid not in blobs:
-                    data = _git(repo, "cat-file", "blob", oid)
-                    try:
-                        data.decode("utf-8")
-                        blobs[oid] = b"\0" not in data
-                    except UnicodeDecodeError:
-                        blobs[oid] = False
-                if not blobs[oid]:
-                    reason = "binary content requires separate review"
-            if reason:
-                findings.append(f"{commit[:12]} {path!r}: {reason}")
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as objects:
+        for commit in commits:
+            for entry in filter(None, _git(repo, "ls-tree", "-rz", commit).split(b"\0")):
+                meta, raw_path = entry.split(b"\t", 1)
+                mode, kind, oid = meta.decode("ascii").split()
+                path = raw_path.decode("utf-8")
+                key = (path, mode, kind, oid)
+                if key in seen:
+                    continue
+                seen.add(key)
+                reason = None
+                if _private(path):
+                    reason = "private-by-policy path"
+                elif kind != "blob" or mode not in ("100644", "100755"):
+                    reason = "symlink or submodule requires separate review"
+                else:
+                    if oid not in blobs:
+                        data = _blob(objects, oid)
+                        try:
+                            data.decode("utf-8")
+                            blobs[oid] = b"\0" not in data
+                        except UnicodeDecodeError:
+                            blobs[oid] = False
+                    if not blobs[oid]:
+                        reason = "binary content requires separate review"
+                if reason:
+                    findings.append(f"{commit[:12]} {path!r}: {reason}")
+    if objects.returncode:
+        raise ValueError(f"git cat-file failed with exit code {objects.returncode}.")
     return findings
 
 

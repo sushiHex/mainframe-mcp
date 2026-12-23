@@ -1,7 +1,7 @@
 """Markdown-aware recursive chunking with code block preservation.
 
 Splits on markdown headers first, then recursively splits large sections.
-Never splits inside code blocks. 512 tokens target, 25% overlap.
+Never splits inside code blocks. The default target and overlap are below.
 """
 
 import re
@@ -100,57 +100,25 @@ def _split_respecting_code_blocks(
 
     Returns list of (chunk_text, char_start, char_end) relative to original doc.
     """
-    if _estimate_tokens(text) <= max_tokens:
+    # The coarsest separator that occurs: paragraphs, lines, sentences, words.
+    sep = next((s for s in ("\n\n", "\n", ". ", " ") if s in text), None)
+    if sep is None or _estimate_tokens(text) <= max_tokens:
         return [(text, base_offset, base_offset + len(text))]
 
-    chunks = []
-    # Split on double newlines first (paragraph boundaries)
-    separators = ["\n\n", "\n", ". ", " "]
-
-    for sep in separators:
-        parts = text.split(sep)
-        if len(parts) <= 1:
-            continue
-
-        current = []
-        current_start = base_offset
-
-        for part in parts:
-            test_text = sep.join(current + [part]) if current else part
-            if _estimate_tokens(test_text) > max_tokens and current:
-                chunk_text = sep.join(current)
-                chunk_end = current_start + len(chunk_text)
-
-                # Check we're not splitting inside a code block. chunk_end is
-                # already absolute (current_start starts at base_offset), so do
-                # NOT add base_offset again.
-                if not _is_inside_code_block(chunk_end, code_blocks):
-                    chunks.append((chunk_text, current_start, chunk_end))
-
-                    # Overlap: include last N tokens worth of text
-                    overlap_chars = int(overlap_tokens / TOKENS_PER_WORD * 5)  # rough char estimate
-                    overlap_start = max(0, len(chunk_text) - overlap_chars)
-                    overlap_text = chunk_text[overlap_start:]
-
-                    current = [overlap_text, part]
-                    current_start = chunk_end - len(overlap_text)
-                else:
-                    # Inside code block — keep accumulating
-                    current.append(part)
-            else:
-                current.append(part)
-
-        if current:
+    chunks, current, current_start = [], [], base_offset
+    for part in text.split(sep):
+        if current and _estimate_tokens(sep.join(current + [part])) > max_tokens:
             chunk_text = sep.join(current)
-            chunks.append((chunk_text, current_start, current_start + len(chunk_text)))
-
-        if chunks:
-            break
-
-    # Fallback: if no separator worked, return the whole text as one chunk
-    if not chunks:
-        chunks = [(text, base_offset, base_offset + len(text))]
-
+            chunk_end = current_start + len(chunk_text)     # already absolute: never add base_offset again
+            if not _is_inside_code_block(chunk_end, code_blocks):       # inside one, keep accumulating
+                chunks.append((chunk_text, current_start, chunk_end))
+                # Overlap: include last N tokens worth of text
+                overlap_chars = int(overlap_tokens / TOKENS_PER_WORD * 5)  # rough char estimate
+                overlap_text = chunk_text[max(0, len(chunk_text) - overlap_chars):]
+                current, current_start = [overlap_text], chunk_end - len(overlap_text)
+        current.append(part)
+    chunk_text = sep.join(current)
+    chunks.append((chunk_text, current_start, current_start + len(chunk_text)))
     return chunks
 
 
@@ -236,12 +204,6 @@ def chunk_markdown(
             section_start = pending_start
             pending_prefix = ""
         merged_sections.append((heading, section_text, section_start))
-    if pending_prefix:
-        if merged_sections:
-            h, t, s = merged_sections[-1]
-            merged_sections[-1] = (h, t + "\n" + pending_prefix, s)
-        else:
-            merged_sections.append(("(merged)", pending_prefix, pending_start))
     sections = merged_sections
 
     # Corpus-policy filter: drop whole sections whose heading matches a
@@ -251,41 +213,20 @@ def chunk_markdown(
     if drop_patterns:
         sections = [s for s in sections if not _heading_is_dropped(s[0], drop_patterns)]
 
-    # Chunk each section
+    # Chunk each section: one that fits comes back whole
     all_chunks = []
-    chunk_idx = 0
-
     for heading, section_text, section_start in sections:
-        if _estimate_tokens(section_text) <= max_tokens:
-            if section_text.strip():
+        for t, s, e in _split_respecting_code_blocks(
+                section_text, max_tokens, overlap_tokens, code_blocks, section_start):
+            if t.strip():
                 all_chunks.append(
                     Chunk(
-                        text=section_text.strip(),
+                        text=t.strip(),
                         heading=heading,
-                        chunk_index=chunk_idx,
-                        char_start=section_start,
-                        char_end=section_start + len(section_text),
-                        token_count=_estimate_tokens(section_text),
+                        chunk_index=len(all_chunks),
+                        char_start=s,
+                        char_end=e,
+                        token_count=_estimate_tokens(t),
                     )
                 )
-                chunk_idx += 1
-        else:
-            # Section too large — split it
-            raw_chunks = _split_respecting_code_blocks(
-                section_text, max_tokens, overlap_tokens, code_blocks, section_start
-            )
-            for t, s, e in raw_chunks:
-                if t.strip():
-                    all_chunks.append(
-                        Chunk(
-                            text=t.strip(),
-                            heading=heading,
-                            chunk_index=chunk_idx,
-                            char_start=s,
-                            char_end=e,
-                            token_count=_estimate_tokens(t),
-                        )
-                    )
-                    chunk_idx += 1
-
     return all_chunks

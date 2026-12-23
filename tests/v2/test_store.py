@@ -4,18 +4,7 @@ import pytest
 from mainframe.core.paths import chunk_key, doc_id
 from mainframe.core.indexer import DocRows
 from mainframe.core.store import Store
-
-
-def _rows(embedder, path, texts, lane="knowledge", source_type="docs", file_hash="fh1", project="proj"):
-    did = doc_id(path)
-    embs = embedder.embed(texts)
-    return DocRows(doc_id=did, doc_path=path, rows=[{
-        "chunk_key": chunk_key(did, i), "doc_id": did, "doc_path": path, "project": project,
-        "lane": lane, "source_type": source_type, "file_hash": file_hash, "content_hash": f"c{i}",
-        "text": t, "heading": "H", "chunk_index": i, "char_start": 0, "char_end": len(t),
-        "token_count": len(t.split()), "vector": e, "authored_at": "2026-01-01T00:00:00",
-        "indexed_at": "2026-01-01T00:00:00",
-    } for i, (t, e) in enumerate(zip(texts, embs))])
+from v2.helpers import _rows
 
 
 def test_upsert_batch_is_one_version(store, fake_embedder):
@@ -23,7 +12,7 @@ def test_upsert_batch_is_one_version(store, fake_embedder):
     a = _rows(fake_embedder, "c:/r/p/docs/a.md", ["alpha one", "alpha two"])
     b = _rows(fake_embedder, "c:/r/p/docs/b.md", ["beta one"])
     res = store.upsert_batch([a, b])
-    assert res.upserted_rows == 3 and res.docs == 2
+    assert res.upserted_rows == 3
     assert len(store.table.list_versions()) == before + 1
     assert store.ledger() == {"c:/r/p/docs/a.md": "fh1", "c:/r/p/docs/b.md": "fh1"}
 
@@ -43,13 +32,13 @@ def test_doc_emptied_and_doc_deleted(store, fake_embedder):
                         _rows(fake_embedder, "c:/r/p/docs/b.md", ["b0"])])
     empty_a = DocRows(doc_id=doc_id("c:/r/p/docs/a.md"), doc_path="c:/r/p/docs/a.md", rows=[])
     store.upsert_batch([empty_a], deleted_doc_ids=[doc_id("c:/r/p/docs/b.md")])
-    assert store.ledger() == {} and store.stats()["total_chunks"] == 0
+    assert store.ledger() == {} and store.count_rows() == 0
 
 
 def test_failed_doc_is_simply_absent_from_batch(store, fake_embedder):
     store.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/a.md", ["a0", "a1"])])
     store.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/b.md", ["b0"])])  # a not in batch
-    assert store.ledger()["c:/r/p/docs/a.md"] == "fh1" and store.stats()["total_chunks"] == 3
+    assert store.ledger()["c:/r/p/docs/a.md"] == "fh1" and store.count_rows() == 3
 
 
 def test_upsert_wins_over_stale_delete_of_same_doc(store, fake_embedder):
@@ -60,7 +49,7 @@ def test_upsert_wins_over_stale_delete_of_same_doc(store, fake_embedder):
     res = store.upsert_batch([a], deleted_doc_ids=[a.doc_id])
     assert res.upserted_rows == 2 and res.deleted_docs == 0
     assert store.ledger() == {"c:/r/p/docs/a.md": "fh1"}
-    assert store.stats()["total_chunks"] == 2
+    assert store.count_rows() == 2
 
 
 def test_search_excludes_captures_by_default_and_is_stably_ordered(store, fake_embedder):
@@ -121,10 +110,9 @@ def test_optimize_creates_indexes_and_health_reports(store, fake_embedder):
 def test_key_lookup_uses_scalar_index(store, fake_embedder):
     store.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/a.md", ["alpha"])])
     store.optimize()
-    plan = store.explain_key_lookup(chunk_key(doc_id("c:/r/p/docs/a.md"), 0))
-    if plan is None:
-        pytest.skip("explain_plan not available on this LanceDB build")
-    assert "ScalarIndexQuery" in plan or "index" in plan.lower()
+    key = chunk_key(doc_id("c:/r/p/docs/a.md"), 0)
+    plan = store.table.search().where(f"chunk_key = '{key}'").limit(1).explain_plan()
+    assert "ScalarIndexQuery" in plan
 
 
 def test_cleanup_window_must_exceed_reader_refresh(tmp_path):
@@ -135,7 +123,7 @@ def test_cleanup_window_must_exceed_reader_refresh(tmp_path):
 def test_drop_rebuilds_empty_table(store, fake_embedder):
     store.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/a.md", ["alpha"])])
     store.drop()
-    assert store.stats()["total_chunks"] == 0 and store.ledger() == {}
+    assert store.count_rows() == 0 and store.ledger() == {}
 
 
 def test_in_rejects_non_hex_ids():
@@ -147,7 +135,7 @@ def test_store_defers_table_until_first_upsert(tmp_path, fake_embedder):
     s = Store(db_path=tmp_path / "lazy", embedding_dim=None)
     assert s.table is None and s.ledger() == {} and s.count_rows() == 0
     assert s.search([0.0] * 64, top_k=5, query_text="x") == []
-    assert s.index_health()["rows"] == 0 and s.stats()["total_chunks"] == 0 and s.optimize() is True
+    assert s.index_health()["rows"] == 0 and s.optimize() is True
     s.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/a.md", ["alpha"])])
     assert s.table is not None and s.embedding_dim == 64 and s.count_rows() == 1
     s2 = Store(db_path=tmp_path / "lazy", embedding_dim=None)

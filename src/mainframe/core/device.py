@@ -28,6 +28,12 @@ _DEVICE_MESSAGES = ("cuda error", "cuda driver", "cuda runtime", "cuda failure",
                     "no kernel image is available")
 
 
+class ModelUnavailable(RuntimeError):
+    """There is no model to run: it failed to load, or that failure is still
+    backing off. Only the registry raises it, and like a device fault it is
+    never one document's failure."""
+
+
 def _causes(exc: BaseException):
     """`exc` and the chain it was explicitly raised `from`. Only `__cause__`:
     `__context__` picks up whatever happened to be in flight, which is not a

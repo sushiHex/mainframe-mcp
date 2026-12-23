@@ -32,7 +32,6 @@ import time
 from mainframe.distill import CHILD_ENV
 
 SYSTEM = "You are a precise information extractor. You never use tools; you answer with JSON only."
-ERRORS = ("missing", "timeout", "exit", "bad_json", "not_success", "cancelled", "os", "too_big", "orphan")
 _POLL = 0.05            # how soon a cancel is seen
 _KILL = 15.0            # taskkill's walk of the tree takes 1.7-3 s on Windows 11
 _REAP = 5.0             # the longest a killed tree may take to let go of the call
@@ -298,8 +297,6 @@ def _ended(proc: subprocess.Popen, since: int, tree: set[int] | None, killed: bo
     return left == set()
 
 
-
-
 def _serve(proc, pumps, box: dict, over: threading.Event, timeout: float, cancel) -> str:
     """Waits for the child's end; the reason to stop it early, or ""."""
     deadline = time.monotonic() + timeout
@@ -372,8 +369,9 @@ def claude_call(model: str, prompt: str, timeout: float = 900, command: list[str
                 cancel: threading.Event | None = None) -> dict:
     """{ok, text, cost_usd, error}: a failure is never an empty success.
 
-    `error` is a category, one of ERRORS: never the child's stderr or stdout,
-    which can carry session text and would be logged and recorded."""
+    `error` is a category (missing timeout exit bad_json not_success cancelled
+    os too_big orphan): never the child's stderr or stdout, which can carry
+    session text and would be logged and recorded."""
     out = {"ok": False, "text": "", "cost_usd": 0.0, "error": ""}
     if command is None:
         exe = shutil.which("claude")

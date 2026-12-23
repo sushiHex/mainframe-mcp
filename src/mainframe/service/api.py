@@ -2,7 +2,6 @@
 Every blocking call is offloaded so the event loop stays responsive."""
 
 import asyncio
-import json
 import os
 import secrets
 
@@ -24,7 +23,7 @@ async def _body(request: Request):
     """Parse the JSON body, or return a 400 response instead of a 500."""
     try:
         body = await request.json()
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
         return None, _bad("body is not valid JSON", "send a JSON object of keyword arguments")
     if not isinstance(body, dict):
         return None, _bad("body must be a JSON object", "send a JSON object of keyword arguments")

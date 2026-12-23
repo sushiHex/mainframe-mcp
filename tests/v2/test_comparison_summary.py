@@ -1,14 +1,10 @@
 """Paired comparisons must preserve query identity and incomplete evidence."""
 
-import importlib.util
-from pathlib import Path
-
 import pytest
 
-SPEC = importlib.util.spec_from_file_location(
-    'summarize_comparison', Path(__file__).resolve().parents[2] / 'eval' / 'summarize_comparison.py')
-summary = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(summary)
+from v2.helpers import load_script
+
+summary = load_script('summarize_comparison', 'eval/summarize_comparison.py')
 
 
 def report(values, *, complete=True):

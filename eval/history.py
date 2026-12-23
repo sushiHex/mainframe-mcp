@@ -22,7 +22,7 @@ def load_results() -> list[dict]:
             data = json.loads(f.read_text(encoding="utf-8"))
             data["_file"] = f.name
             results.append(data)
-        except (json.JSONDecodeError, KeyError):
+        except json.JSONDecodeError:
             continue
     return results
 

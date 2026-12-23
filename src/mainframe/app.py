@@ -24,7 +24,7 @@ from mainframe.core.secrets import scrub_secrets
 from mainframe.core.store import INDEX_DIRNAME, IndexStaleError, Store
 from mainframe.memory.capture import write_capture
 from mainframe.memory.lanes import Lanes, capture_id_of, safe_name
-from mainframe.service.events import EventStore
+from mainframe.service.events import EVENTS_DB, EventStore
 from mainframe.service.mutations import QueueStopped
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,7 @@ class Mainframe:
         self.mainframe_dir.mkdir(parents=True, exist_ok=True)
         self.lanes = Lanes(config)
         self.lanes.ensure_dirs()
-        self.events = events or EventStore(self.mainframe_dir / "events.db")
+        self.events = events or EventStore(self.mainframe_dir / EVENTS_DB)
         self.store = store or Store(db_path=self.mainframe_dir / INDEX_DIRNAME, embedding_dim=None,
                                     fingerprint=Store.fingerprint_from_config(config),
                                     **Store.search_kwargs_from_config(config))
@@ -66,15 +66,10 @@ class Mainframe:
         # nothing here needs rebuilding when a model is reloaded underneath it.
         self.searcher = SearchService(self.models, self.store, config)
         self.mutations = None        # attached by the daemon
-        self.invalidation = None     # attached by the daemon
         self.nonce = None            # set by the daemon
         self.distiller = None        # attached by the daemon in a distill mode other than off
         self.warm_up = None          # the startup warm-up's PHASE while one runs; None otherwise
         self.started_at = datetime.now()
-
-    @classmethod
-    def from_config(cls, config: dict) -> "Mainframe":
-        return cls(config)
 
     # ---- reads ----
 
@@ -185,7 +180,7 @@ class Mainframe:
             "memory": {"mode": "published captures"},       # No counts: status reads cached health, never scans.
             "scope": {"include": self.config["paths"].get("include_projects", []),
                       "exclude": self.config["paths"].get("exclude_projects", []),
-                      "skipped_projects": getattr(self.lanes, "skipped_projects", 0)},
+                      "skipped_projects": self.lanes.skipped_projects},
             "distill": self._distill_status(),
             "recent_events": self.events.recent(20),
         }
@@ -265,8 +260,7 @@ class Mainframe:
             return _reload
         raise ValueError(f"unknown job {kind!r}; expected one of {JOBS}")
 
-    def submit(self, kind: str, *args, wait: bool = True, timeout=None,
-               on_retryable_failure=None, on_success=None):
+    def submit(self, kind: str, *args, wait: bool = True, on_retryable_failure=None, on_success=None):
         """Run a mutation and its completion action as one job.
 
         Completion actions take no arguments and run on the executing thread,
@@ -274,9 +268,10 @@ class Mainframe:
         inline, and reentrant calls. The caller owns restoring consumed work;
         `_worth_retrying` excludes permanent failures from that restoration.
 
-        `wait` and `timeout` control only how the caller observes the job. A
-        timed-out wait leaves the job and its completion action intact; a
-        TimeoutError raised BY the job is handled like any other failure.
+        `wait` controls only how the caller observes the job: False returns its
+        future, and a wait on it that times out leaves the job and its
+        completion action intact. A TimeoutError raised BY the job is handled
+        like any other failure.
 
         Pass materialized arguments, since queued work consumes them on another
         thread. Queue admission errors propagate without running completion
@@ -299,4 +294,4 @@ class Mainframe:
         if q is None or q.is_worker_thread():
             return execute()
         fut = q.submit(kind, execute)
-        return fut.result(timeout=timeout) if wait else fut
+        return fut.result() if wait else fut

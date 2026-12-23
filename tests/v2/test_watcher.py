@@ -4,17 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from mainframe.service.watcher import Invalidation, Watcher
-
-
-class FakeClock:
-    def __init__(self):
-        self.t = 100.0
-    def __call__(self):
-        return self.t
+from v2.fakes import FakeObserver, Mono
 
 
 def test_invalidation_dedups_paths_and_measures_quiet():
-    clk = FakeClock()
+    clk = Mono()
     d = Invalidation(clock=clk)
     assert d.state(clk()) == (0, float("inf"), False)
     d.touch("C:/a.md"); d.touch("C:/a.md"); d.touch("C:/b.md")
@@ -27,7 +21,7 @@ def test_invalidation_dedups_paths_and_measures_quiet():
 def test_a_full_scan_subsumes_the_paths_and_is_not_debounced():
     """One statement, one accumulator: a rescan re-enumerates the lanes, so
     every path recorded before it is already covered."""
-    clk = FakeClock()
+    clk = Mono()
     d = Invalidation(clock=clk)
     d.touch("C:/a.md")
     d.reconcile("directory_event")
@@ -49,24 +43,6 @@ def test_taking_paths_leaves_a_racing_reconcile_standing():
     assert d.take_paths() == ("C:/a.md",)
     assert d.full is True
     assert d.drain() == ("directory_event",)
-
-
-class FakeObserver:
-    instances = []
-    def __init__(self):
-        self.scheduled, self.started, self.stopped = [], False, False
-        self.emitters = []
-        FakeObserver.instances.append(self)
-    def schedule(self, handler, path, recursive=False):
-        self.scheduled.append((handler, path, recursive))
-    def start(self):
-        self.started = True
-    def stop(self):
-        self.stopped = True
-    def join(self, timeout=None):
-        pass
-    def is_alive(self):
-        return self.started and not self.stopped
 
 
 def _ev(src, dest=None, is_dir=False):

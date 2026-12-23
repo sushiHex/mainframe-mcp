@@ -129,9 +129,10 @@ def test_native_custom_architecture_cannot_silently_fall_back_to_builtin(monkeyp
 
 
 def test_native_runtime_refuses_older_dependency_pair(monkeypatch):
+    import importlib.metadata
     from mainframe.core import encoding
 
-    monkeypatch.setattr(encoding, 'version', lambda name: '5.3.0')
+    monkeypatch.setattr(importlib.metadata, 'version', lambda name: '5.3.0')
     with pytest.raises(RuntimeError, match='native'):
         encoding.require_native_runtime()
 
@@ -174,7 +175,7 @@ def test_native_identity_survives_loss_of_legacy_sidecar(tmp_path, fake_embedder
 
 
 def test_unknown_vectors_cannot_acquire_native_identity_without_rebuild(tmp_path, fake_embedder):
-    from v2.test_store import _rows
+    from v2.helpers import _rows
 
     original = Store(tmp_path / 'db', embedding_dim=64)
     original.upsert_batch([_rows(fake_embedder, 'c:/fixture/doc.md', ['alpha'])])

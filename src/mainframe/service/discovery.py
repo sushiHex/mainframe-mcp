@@ -49,7 +49,18 @@ def read_discovery(config):
         return None
 
 
-def probe(config, http=None) -> dict | None:
+def base_url(info: dict) -> str:
+    """Where the daemon that published `info` listens: loopback, always."""
+    return f"http://127.0.0.1:{info['port']}"
+
+
+def auth_headers(config) -> dict:
+    """What every request to the daemon carries, when a token is configured."""
+    token = config["service"].get("token")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def probe(config, http) -> dict | None:
     """The discovery record of a daemon that is REALLY running, else None.
 
     Never raises: an unreachable port, a foreign service, a stale nonce and a
@@ -61,14 +72,8 @@ def probe(config, http=None) -> dict | None:
     info = read_discovery(config)
     if not info:
         return None
-    token = config["service"].get("token")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    client = http
-    if client is None:
-        import httpx
-        client = httpx.Client(timeout=5)
     try:
-        r = client.get(f"http://127.0.0.1:{info['port']}/healthz", headers=headers)
+        r = http.get(base_url(info) + "/healthz", headers=auth_headers(config))
         body = r.json()
         if r.status_code == 200 and body.get("ok") and body.get("nonce") == info.get("nonce"):
             return dict(info, health=body)
