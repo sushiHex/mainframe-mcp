@@ -154,22 +154,22 @@ def test_a_stale_index_refuses_before_it_embeds_and_is_not_requeued(cfg, tmp_pat
     embeds = []
 
     class CountingEmbedder(FakeEmbedder):
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             embeds.append(len(texts))
-            return super().embed(texts, batch_size)
+            return super().embed(texts)
 
     models = Models(cfg, embedder_factory=lambda c: CountingEmbedder(dim=64),
                     reranker_factory=lambda c: FakeReranker(top_k=3))
     app = Mainframe(cfg, models=models, events=EventStore(tmp_path / "ev.db"))
-    app.invalidation = Invalidation()
+    invalidation = Invalidation()
     p = str(write_md(tmp_path / "repos" / "p" / "docs" / "b.md", "# T\n\nbeta text.\n"))
 
     # The undo is offered exactly as the scheduler offers it, so the assertion
     # below has teeth: `_worth_retrying` is what must refuse it.
     with pytest.raises(IndexStaleError):
-        app.submit("index", [p], on_retryable_failure=lambda: app.invalidation.touch(p))
+        app.submit("index", [p], on_retryable_failure=lambda: invalidation.touch(p))
     assert embeds == [], "the batch was embedded for a write that could never land"
-    assert app.invalidation.take_paths() == (), "a permanent failure was queued for retry"
+    assert invalidation.take_paths() == (), "a permanent failure was queued for retry"
 
 
 def test_status_reports_rebuild_required(cfg, tmp_path, fake_embedder):

@@ -93,7 +93,7 @@ def chunk_document(lf: LaneFile, text: str, chunk_cfg: dict) -> tuple[list, str]
 
 
 def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | None = None,
-                     contextualizer=None, now: str | None = None):
+                     contextualizer=None):
     try:
         text = Path(lf.path).read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -138,7 +138,7 @@ def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | Non
         authored_at = datetime.fromtimestamp(Path(lf.path).stat().st_mtime).isoformat()
     except OSError:
         authored_at = ""
-    indexed_at = now or datetime.now().isoformat()
+    indexed_at = datetime.now().isoformat()
     source_type = classify_source_type(lf.lane, lf.path, kind)
     rows = [{
         "chunk_key": chunk_key(did, c.chunk_index), "doc_id": did, "doc_path": lf.path,

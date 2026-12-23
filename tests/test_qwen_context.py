@@ -70,7 +70,6 @@ def scorer():
         model_max_length=100_000, model_input_names=["input_ids", "attention_mask"])
     r = module.Reranker.__new__(module.Reranker)
     r.instruction = "Find relevant evidence"
-    r._quantized = True
     r._yes_id, r._no_id = 0, 1
     r.tokenizer = tokenizer
     seen = []

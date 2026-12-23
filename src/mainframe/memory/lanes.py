@@ -44,7 +44,6 @@ SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "extracte
 SKIP_FILES = frozenset({"README.md", "CONTRIBUTING.md", "CHANGELOG.md", "LICENSE.md",
                         "TODO.md", "NEWS.md", "SCORECARD.md"})
 ADHOC_PROJECT = "_adhoc"
-QUARANTINE = "quarantine"
 OVERFLOW = "overflow"
 SAFE_NAME_RE = re.compile(r"^(?:_adhoc|[A-Za-z0-9][A-Za-z0-9._-]*)$")
 
@@ -350,28 +349,20 @@ class Lanes:
     def capture_dir(self, project: str) -> Path:
         return self.captures / safe_name(project)
 
-    def quarantine_dir(self, project: str) -> Path:
-        return self.capture_dir(project) / QUARANTINE
-
     def overflow_dir(self, project: str) -> Path:
         return self.capture_dir(project) / OVERFLOW
 
-    def capture_files(self, project: str | None = None) -> list:
-        if project is not None:
-            safe_name(project)
+    def capture_files(self) -> list:
         if not self.captures.exists():
             return []
-        projects = [project] if project else sorted(
-            p.name for p in self.captures.iterdir() if p.is_dir() and SAFE_NAME_RE.match(p.name))
         out = []
-        for proj in projects:
-            d = self.captures / proj
-            if not d.is_dir() or _is_link(d, self._captures_real):
+        for d in sorted(self.captures.iterdir()):
+            if not d.is_dir() or not SAFE_NAME_RE.match(d.name) or _is_link(d, self._captures_real):
                 continue
             project_root = canonical(d)
             # top level only, case-insensitive .md (POSIX glob is case-sensitive): quarantine/overflow excluded
             for f in sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() == ".md"):
-                lf = self._contained(f, project_root, CAPTURE_LANE, proj)
+                lf = self._contained(f, project_root, CAPTURE_LANE, d.name)
                 if lf is not None:
                     out.append(lf)
         return by_canonical_path(out)

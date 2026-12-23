@@ -1,6 +1,5 @@
 """Explicit, reproducible embedding contracts; no model imports or allocation."""
 
-from importlib.metadata import version
 import re
 
 
@@ -32,6 +31,8 @@ def native_contract(config: dict) -> dict | None:
 
 def require_native_runtime():
     """Use the library pair exercised by the pinned local-model trials."""
+    from importlib.metadata import version
+
     from packaging.version import Version
 
     for package, minimum in (('sentence-transformers', '5.4.1'), ('transformers', '5.7.0')):

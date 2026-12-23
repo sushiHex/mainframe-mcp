@@ -12,7 +12,6 @@ from mainframe.core.reranker import Reranker
 def test_final_token_projection_preserves_scores_and_fixed_batch_order():
     reranker = Reranker.__new__(Reranker)
     reranker.instruction = "Find relevant evidence"
-    reranker._quantized = True
     reranker._yes_id, reranker._no_id = 0, 1
     batches, projected, cache_settings = [], [], []
 

@@ -11,9 +11,6 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
-from xml.sax.saxutils import escape
-
-import httpx
 
 from mainframe.config import load_config
 from mainframe.distill import MODELS
@@ -63,6 +60,7 @@ class DaemonClient:
     @property
     def http(self):
         if self._http is None:
+            import httpx
             self._http = httpx.Client(timeout=600, headers=auth_headers(self.config))
         return self._http
 
@@ -102,6 +100,7 @@ def task_report(interpreter: str) -> list:
 
 
 def task_xml(config: dict) -> str:
+    from xml.sax.saxutils import escape     # it loads urllib.request, which `mainframe hook` never needs
     exe = escape(task_interpreter())
     wd = escape(config["paths"]["mainframe_dir"])
     # The task fires at, and runs as, the logon of the user who registers it.
@@ -187,6 +186,7 @@ def _call(fn) -> int:
     failures are reported as "could not reach the daemon" — anything else
     (a bug in handling an otherwise-successful response, say) surfaces with
     its own message instead of being mislabeled as connectivity."""
+    import httpx        # not at the top: `mainframe hook` shares this module and never speaks HTTP
     try:
         fn()
     except (httpx.TransportError, ConnectionError) as e:
@@ -330,7 +330,7 @@ def serve_child() -> int:
         return 0
 
 
-def start_daemon(config, runner, spawn, http=None, timeout=START_WAIT_SECONDS) -> int:
+def start_daemon(config, runner, spawn, http, timeout=START_WAIT_SECONDS) -> int:
     """Make a daemon exist AND answer, or say why one does not.
 
     Prefers the logon task, so that a manual start runs what logon runs. When no
@@ -551,11 +551,7 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
         from mainframe.distill import session as distill_session
         config = config or load_config()
         try:
-            until = None
-            if args.until is not None:
-                until = datetime.fromisoformat(args.until)
-                if until.tzinfo is None:
-                    raise ValueError("--until needs its zone: a UTC time such as 2026-12-31T23:59:59Z")
+            until = None if args.until is None else datetime.fromisoformat(args.until)
             d = distill_session.export(distill_session.sessions_root(config), args.session, args.out, until=until)
         except (ValueError, OSError) as e:
             print(f"mainframe: export refused ({e})", file=sys.stderr)
@@ -665,8 +661,7 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
             return 1
         return _call(lambda: _emit(client.post("/capture", json={
             "content": text, "title": args.title or Path(args.file).stem,
-            "project": args.project, "session_id": args.session_id, "kind": args.kind,
-            "captured_by": "cli"})))
+            "project": args.project, "session_id": args.session_id, "kind": args.kind})))
     return 0
 
 

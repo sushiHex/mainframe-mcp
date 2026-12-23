@@ -19,7 +19,7 @@ def test_fifo_single_thread_and_worker_detection(tmp_path):
         time.sleep(0.01)
         order.append(i)
         return i * 2
-    futs = [q.submit(f"j{i}", job, i) for i in range(5)]
+    futs = [q.submit(f"j{i}", lambda i=i: job(i)) for i in range(5)]
     assert [f.result(timeout=5) for f in futs] == [0, 2, 4, 6, 8]
     assert order == [0, 1, 2, 3, 4] and len(threads) == 1 and all(on_worker) and not q.is_worker_thread()
     assert q.stop(timeout=5) is True
@@ -120,6 +120,6 @@ def test_stop_fails_orphaned_futures(tmp_path):
     q._stop_sent = True                # bypass the lock — simulate the lost race
     q._q.put(_STOP)
     orphan: Future = Future()
-    q._q.put(("orphan", lambda: None, (), {}, orphan))
+    q._q.put(("orphan", lambda: None, orphan))
     assert q.stop(timeout=5) is True
     assert isinstance(orphan.exception(timeout=1), QueueStopped)

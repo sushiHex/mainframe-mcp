@@ -150,13 +150,10 @@ class Embedder:
         return last_hidden_states[
             torch.arange(batch_size, device=last_hidden_states.device), sequence_lengths]
 
-    def embed(self, texts: list[str], batch_size: int | None = None) -> list[list[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        # Clip even an explicit caller batch_size to the grid-safe cap.
-        bs = batch_size or self.batch_size
-        if not self.encoding:
-            bs = min(bs, self._safe_batch)
+        bs = self.batch_size
         try:
             return self._embed_at(texts, bs)
         except torch.cuda.OutOfMemoryError:

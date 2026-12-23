@@ -84,7 +84,6 @@ class IndexStaleError(RuntimeError):
 @dataclass
 class BatchResult:
     upserted_rows: int
-    docs: int
     deleted_docs: int
 
 
@@ -93,7 +92,10 @@ class Store:
                  recency_weight: float = 0.0, recency_halflife_days: float = 90.0,
                  read_consistency_seconds: int = 30, cleanup_minutes: int = 120,
                  fingerprint: dict | None = None):
-        self.reconfigure(tier_boost or {}, recency_weight, recency_halflife_days)
+        self.tier_boost = tier_boost or {}
+        self._recency_weight = recency_weight
+        self._recency_halflife = (recency_halflife_days
+                                  if recency_halflife_days and recency_halflife_days > 0 else 90.0)
         self.db_path = Path(db_path)
         self.embedding_dim = embedding_dim
         self.fingerprint = fingerprint
@@ -154,12 +156,6 @@ class Store:
         if contract:
             fingerprint[ENCODING_FIELD] = contract
         return fingerprint
-
-    def reconfigure(self, tier_boost: dict, recency_weight: float, recency_halflife_days: float):
-        self.tier_boost = tier_boost
-        self._recency_weight = recency_weight
-        self._recency_halflife = (recency_halflife_days
-                                  if recency_halflife_days and recency_halflife_days > 0 else 90.0)
 
     # ---------- schema ----------
 
@@ -413,7 +409,7 @@ class Store:
         rows = [r for d in docs for r in d.rows]
         if self.table is None:
             if not rows:
-                return BatchResult(0, len(docs), 0)
+                return BatchResult(0, 0)
             self._create_table(len(rows[0]["vector"]))
         if rows and len(rows[0]["vector"]) != self.embedding_dim:
             raise ValueError(
@@ -433,7 +429,7 @@ class Store:
             self.table.delete(self._in(deleted))
         logger.info(f"upsert_batch: {len(rows)} rows across {len(docs)} docs, "
                     f"{len(deleted)} docs deleted")
-        return BatchResult(len(rows), len(docs), len(deleted))
+        return BatchResult(len(rows), len(deleted))
 
     def optimize(self) -> bool:
         """Ensure the FTS/BTREE indexes answer, THEN compact and clean up
@@ -452,12 +448,6 @@ class Store:
         ok = True
         try:
             self.table.optimize(cleanup_older_than=self.cleanup)
-        except TypeError:  # signature drift
-            try:
-                self.table.optimize()
-            except Exception as e:
-                logger.warning(f"optimize fallback (no-arg) failed (non-fatal): {e}")
-                ok = False
         except Exception as e:
             logger.warning(f"optimize failed (non-fatal): {e}")
             ok = False

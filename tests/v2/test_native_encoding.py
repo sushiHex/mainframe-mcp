@@ -129,9 +129,10 @@ def test_native_custom_architecture_cannot_silently_fall_back_to_builtin(monkeyp
 
 
 def test_native_runtime_refuses_older_dependency_pair(monkeypatch):
+    import importlib.metadata
     from mainframe.core import encoding
 
-    monkeypatch.setattr(encoding, 'version', lambda name: '5.3.0')
+    monkeypatch.setattr(importlib.metadata, 'version', lambda name: '5.3.0')
     with pytest.raises(RuntimeError, match='native'):
         encoding.require_native_runtime()
 

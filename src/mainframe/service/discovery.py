@@ -60,7 +60,7 @@ def auth_headers(config) -> dict:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-def probe(config, http=None) -> dict | None:
+def probe(config, http) -> dict | None:
     """The discovery record of a daemon that is REALLY running, else None.
 
     Never raises: an unreachable port, a foreign service, a stale nonce and a
@@ -72,9 +72,6 @@ def probe(config, http=None) -> dict | None:
     info = read_discovery(config)
     if not info:
         return None
-    if http is None:
-        import httpx
-        http = httpx.Client(timeout=5)
     try:
         r = http.get(base_url(info) + "/healthz", headers=auth_headers(config))
         body = r.json()

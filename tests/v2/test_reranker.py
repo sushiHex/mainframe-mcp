@@ -40,7 +40,6 @@ def test_score_qwen3_retries_per_item_on_oom():
     import torch
 
     r = rr.Reranker.__new__(rr.Reranker)
-    r._quantized = False
     r.instruction = "i"
     r._yes_id, r._no_id = 0, 1
     calls = []

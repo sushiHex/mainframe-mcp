@@ -61,14 +61,13 @@ def test_capture_lane_layout_and_exclusions(cfg):
     L = Lanes(cfg)
     d = L.capture_dir("proj")
     write_md(d / "2026-01-01-000000-ab12cd34-ef56ab78.md", render({"capture_id": "ef56ab78"}) + "# S\n")
-    write_md(L.quarantine_dir("proj") / "junk.md", "# junk")
+    write_md(L.capture_dir("proj") / "quarantine" / "junk.md", "# junk")
     write_md(L.overflow_dir("proj") / "over.md", "# over")
     write_md(L.capture_dir(ADHOC_PROJECT) / "2026-01-01-000001-x-y.md", "# adhoc")
     files = L.capture_files()
     assert sorted(Path(f.path).name for f in files) == ["2026-01-01-000000-ab12cd34-ef56ab78.md", "2026-01-01-000001-x-y.md"]
     assert {f.lane for f in files} == {"capture"}
     assert {f.project for f in files} == {"proj", ADHOC_PROJECT}
-    assert [f.project for f in L.capture_files("proj")] == ["proj"]
 
 
 def test_capture_id_from_frontmatter_or_body(tmp_path):
@@ -109,13 +108,6 @@ def test_unsafe_project_or_slug_is_rejected(cfg):
         with pytest.raises(ValueError):
             L.capture_dir(bad)
     assert L.capture_dir(ADHOC_PROJECT).name == ADHOC_PROJECT   # _adhoc stays valid
-
-
-def test_capture_files_validates_explicit_project(cfg):
-    L = Lanes(cfg)
-    for bad in ("../evil", "C:/evil", "a/b", ".hidden", ""):
-        with pytest.raises(ValueError):
-            L.capture_files(bad)
 
 
 def test_an_agents_working_tree_is_not_the_projects_knowledge(cfg):
@@ -304,8 +296,8 @@ def test_containment_is_a_prefix_test_on_whole_segments():
 def test_resolve_capture_lane_and_scope(cfg):
     L = Lanes(cfg)
     cap = write_md(L.capture_dir("proj") / "2026-01-01-000000-s-c.md", "# cap")
-    q = write_md(L.quarantine_dir("proj") / "x.md", "# quarantined")
-    assert L.resolve(cap) == next(f for f in L.capture_files("proj"))
+    q = write_md(L.capture_dir("proj") / "quarantine" / "x.md", "# quarantined")
+    assert L.resolve(cap) == next(iter(L.capture_files()))
     assert L.resolve(q) is None
     cfg["paths"]["exclude_projects"] = ["proj"]
     assert Lanes(cfg).resolve(write_md(_repo(cfg, "proj") / "docs" / "a.md", "# a")) is None
@@ -356,7 +348,7 @@ def test_could_belong_is_a_pure_string_predicate(cfg):
     assert L.could_belong(Path(cfg["paths"]["repos_dir"]) / "loose.md") is False
     assert L.could_belong(Path(cfg["paths"]["repos_dir"]) / ".hidden" / "docs" / "x.md") is False
     assert L.could_belong(L.capture_dir("proj") / "2026-01-01-000000-s-c.md") is True
-    assert L.could_belong(L.quarantine_dir("proj") / "x.md") is False
+    assert L.could_belong(L.capture_dir("proj") / "quarantine" / "x.md") is False
     assert L.could_belong(Path(cfg["paths"]["mainframe_dir"]) / ".lancedb" / "x.md") is False
     assert L.could_belong(Path(cfg["paths"]["mainframe_dir"]).parent / "elsewhere" / "docs" / "a.md") is False
     cfg["paths"]["exclude_projects"] = ["proj"]

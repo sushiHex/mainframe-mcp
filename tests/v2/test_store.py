@@ -23,7 +23,7 @@ def test_upsert_batch_is_one_version(store, fake_embedder):
     a = _rows(fake_embedder, "c:/r/p/docs/a.md", ["alpha one", "alpha two"])
     b = _rows(fake_embedder, "c:/r/p/docs/b.md", ["beta one"])
     res = store.upsert_batch([a, b])
-    assert res.upserted_rows == 3 and res.docs == 2
+    assert res.upserted_rows == 3
     assert len(store.table.list_versions()) == before + 1
     assert store.ledger() == {"c:/r/p/docs/a.md": "fh1", "c:/r/p/docs/b.md": "fh1"}
 

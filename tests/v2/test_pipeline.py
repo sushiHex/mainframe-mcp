@@ -286,9 +286,9 @@ def test_only_the_embedding_runs_under_the_lock(cfg, store, tmp_path):
             super().__init__(dim)
             self.embed_calls = []
 
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             self.embed_calls.append(list(texts))
-            return super().embed(texts, batch_size)
+            return super().embed(texts)
 
     recording = _LoggingRecordingModels(FakeEmbedder(dim=64))
     pipe = IndexPipeline(Lanes(cfg), store, recording, cfg, EventStore(tmp_path / "ev2.db"))
@@ -323,11 +323,11 @@ def _flaky_models(cfg, exc, fail_on):
             super().__init__(dim=64)
             self.sick = sick
 
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             if self.sick and any(fail_on in t for t in texts):
                 self.sick = False
                 raise exc
-            return super().embed(texts, batch_size)
+            return super().embed(texts)
 
     def _load(_cfg):
         loads.append(1)
@@ -635,7 +635,7 @@ def _retractable(cfg, store, tmp_path, project="p"):
 
 
 def _retract(lanes, cap, project="p"):
-    q = lanes.quarantine_dir(project)
+    q = lanes.capture_dir(project) / "quarantine"
     q.mkdir(parents=True, exist_ok=True)
     return Path(shutil.move(str(cap), str(q / cap.name)))
 

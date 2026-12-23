@@ -190,7 +190,6 @@ class Outcome:
     kind: str               # step idle exhausted failed cancelled changed frozen blocked
     category: str = ""      # for failed: call bad_reply io unreadable budget
     summary: int = 0
-    report: dict | None = None
 
 
 @dataclass
@@ -465,7 +464,7 @@ def _cut(files: dict, meta: dict, state: dict, until: datetime) -> dict:
     last of them, rebuilt from the recorded replies. The rebuild must
     reproduce the committed state at the end, or nothing is exported."""
     if until.tzinfo is None:
-        raise ValueError("--until must be a UTC time, with its zone")
+        raise ValueError("--until needs its zone: a UTC time such as 2026-12-31T23:59:59Z")
     step_lines = files[f"{RUN}/steps.jsonl"].splitlines(keepends=True)
     k = 0
     for raw in step_lines:
@@ -582,7 +581,7 @@ def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
     """None when `transcript` of `project`, at path `cwd`, is the one this
     record took up; otherwise the record is marked blocked and kept. The file
     itself is verified by apply_next, on the handle it reads."""
-    if s.blocked or s.meta["status"] != "active":
+    if s.status != "active":
         return None
     why = ""
     if s.meta["project"] != project:
@@ -594,8 +593,7 @@ def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
     return _mark(s, "blocked", why) if why else None
 
 
-def apply_next(s: Session, call, budget, extract_model: str = MODELS[0], audit_model: str = MODELS[1],
-               pin: tuple[str, str] | None = None, attempts=None) -> Outcome:
+def apply_next(s: Session, call, budget, pin: tuple[str, str] | None = None, attempts=None) -> Outcome:
     """Apply the next summary of the session's transcript, if any, and commit
     it. `call(model, prompt)` is `claude_call`'s shape; every attempt is
     reserved on `budget` first, then recorded by `attempts(line)` (the
@@ -606,7 +604,7 @@ def apply_next(s: Session, call, budget, extract_model: str = MODELS[0], audit_m
         return Outcome("blocked", s.blocked)
     if s.meta["status"] != "active":
         return Outcome(s.meta["status"], s.meta["reason"])
-    if (s.meta["prompt_version"], s.meta["pin_sha256"]) != (pin or running_pin(extract_model, audit_model)):
+    if (s.meta["prompt_version"], s.meta["pin_sha256"]) != (pin or running_pin()):
         return _mark(s, "frozen", "prompts, loop, runner, models or scrubber changed since take-up")
     _tidy(s)
     try:
@@ -617,7 +615,7 @@ def apply_next(s: Session, call, budget, extract_model: str = MODELS[0], audit_m
             why = _foreign(s.meta, f)
             if why:
                 return _mark(s, "blocked", why)
-            pairs, final = source.checkpoints(f, s.cursor())
+            pairs, final = source.checkpoints(f, s.cursor(), limit=1)
     except source.TranscriptChanged:
         # Nothing is retired: what was committed stays as it was.
         return _mark(s, "changed", "the transcript's consumed bytes changed")
@@ -639,8 +637,7 @@ def apply_next(s: Session, call, budget, extract_model: str = MODELS[0], audit_m
         def log(line):
             attempts({"session": s.meta["session"], "summary": summary.uuid, "n": n, **line})
     try:
-        state, report = run_step(s.state, text, n, call, calls.append, extract_model, audit_model, budget.reserve,
-                                 log)
+        state, report = run_step(s.state, text, n, call, calls.append, *MODELS, budget.reserve, log)
     except OSError:                         # the attempt log refused the reservation line: no call made
         return Outcome("failed", "io", n)
     except Exhausted:
@@ -653,4 +650,4 @@ def apply_next(s: Session, call, budget, extract_model: str = MODELS[0], audit_m
         _commit(s, n, summary, text, state, report, calls, checkpoint, budget.today().isoformat())
     except OSError:
         return Outcome("failed", "io", n)
-    return Outcome("step", summary=n, report=report)
+    return Outcome("step", summary=n)

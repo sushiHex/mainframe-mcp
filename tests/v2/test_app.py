@@ -20,7 +20,6 @@ def _app(cfg, store, tmp_path):
 
 def _attach(app):
     app.mutations = MutationQueue(app.events)
-    app.invalidation = Invalidation()
     app.mutations.start()
     return app
 
@@ -64,10 +63,10 @@ def test_submit_inline_on_worker_and_requeue_on_failure(cfg, store, tmp_path, mo
         return app.submit("optimize")          # inline: must NOT deadlock
     assert app.mutations.run("outer", nested, timeout=5) == {"ok": True} and seen["on_worker"]
     monkeypatch.setattr(app.pipeline, "index", lambda paths: (_ for _ in ()).throw(RuntimeError("cuda")))
-    paths = ["C:/x.md", "C:/y.md"]
+    paths, invalidation = ["C:/x.md", "C:/y.md"], Invalidation()
     with pytest.raises(RuntimeError):
-        app.submit("index", paths, on_retryable_failure=lambda: [app.invalidation.touch(p) for p in paths])
-    assert sorted(app.invalidation.take_paths()) == paths      # given back for the next tick
+        app.submit("index", paths, on_retryable_failure=lambda: [invalidation.touch(p) for p in paths])
+    assert sorted(invalidation.take_paths()) == paths      # given back for the next tick
     fut = app.submit("optimize", wait=False)
     assert fut.result(timeout=5) == {"ok": True} and JOBS == ("index", "rescan", "optimize", "reload")
     app.mutations.stop()
@@ -284,7 +283,7 @@ def test_a_wait_timeout_does_not_abandon_the_jobs_later_recovery(cfg, store, tmp
     monkeypatch.setattr(app.pipeline, "index", job)
     try:
         with pytest.raises(TimeoutError):
-            app.submit("index", (), timeout=0, on_retryable_failure=lambda: undone.append(1))
+            app.submit("index", (), wait=False, on_retryable_failure=lambda: undone.append(1)).result(timeout=0)
         assert undone == [], "a caller's wait timeout is not a job failure"
         release.set()
         app.mutations.run("barrier", lambda: None, timeout=5)

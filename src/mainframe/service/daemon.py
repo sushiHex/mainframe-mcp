@@ -113,7 +113,7 @@ class Daemon:
                                is_relevant=app.lanes.could_belong,
                                is_relevant_dir=app.lanes.dir_matters)
         self.scheduler = Scheduler(app, self.invalidation, self.watcher, self.mutations, self.config)
-        app.mutations, app.invalidation, app.nonce = self.mutations, self.invalidation, self.nonce
+        app.mutations, app.nonce = self.mutations, self.nonce
 
     def _start(self):
         app = self.app

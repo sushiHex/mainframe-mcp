@@ -47,7 +47,7 @@ class FakeEmbedder:
             n = 1.0
         return (v / n).tolist()
 
-    def embed(self, texts, batch_size=None):
+    def embed(self, texts):
         return [self._vec(t) for t in texts]
 
     def embed_query(self, query):

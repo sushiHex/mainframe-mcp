@@ -45,7 +45,7 @@ from datetime import datetime
 from pathlib import Path
 
 from mainframe.core.paths import in_git_checkout
-from mainframe.distill import MODELS, session, source
+from mainframe.distill import session, source
 from mainframe.distill import budget as budget_mod
 from mainframe.distill.runner import claude_call
 from mainframe.memory.atomic import write_atomic
@@ -69,10 +69,9 @@ class Distiller:
         self.budget = budget_mod.Budget(self.root / "budget.json", cfg["max_calls_per_day"], clock=today)
         # The code in memory, pinned once: a wheel installed under a running
         # daemon changes the sources on disk, not what this process runs.
-        self.pin = pin or session.running_pin(*MODELS)
+        self.pin = pin or session.running_pin()
         self._call, self._clock = call or claude_call, clock
-        self.cancel = threading.Event()          # handed to every call: a stop kills the child
-        self._stopping = threading.Event()
+        self.cancel = threading.Event()          # the worker is stopping; handed to every call, whose child it kills
         self._thread = None
         self._sessions: dict[str, session.Session] = {}
         self._hydrated = False
@@ -114,7 +113,6 @@ class Distiller:
 
     def stop(self, timeout=None) -> bool:
         """Ask the worker to stop, cancelling its call; True once it is gone."""
-        self._stopping.set()
         self.cancel.set()
         return self.join(timeout)
 
@@ -126,7 +124,7 @@ class Distiller:
         return not t.is_alive()
 
     def _run(self):
-        while not self._stopping.is_set():
+        while not self.cancel.is_set():
             try:
                 worked = self.run_round()
             except Exception as e:        # a defect, or an unreadable sessions directory: retried
@@ -135,7 +133,7 @@ class Distiller:
                 logger.warning("distiller round failed: %s", type(e).__name__)
                 self._publish_quietly()
             if not worked:
-                self._stopping.wait(self.wake_in())
+                self.cancel.wait(self.wake_in())
 
     def wake_in(self) -> float:
         """min(interval, the earliest cooldown still ahead)."""
@@ -182,13 +180,13 @@ class Distiller:
             order = []
         worked = False
         for sid in order:
-            if self._stopping.is_set() or self._halted:
+            if self.cancel.is_set() or self._halted:
                 break
             name, path = live[sid]
             s = self._sessions[sid]
             try:
                 o = session.bind(s, name, path, projects[name]) or \
-                    session.apply_next(s, self._ask, self.budget, *MODELS, pin=self.pin, attempts=self._record)
+                    session.apply_next(s, self._ask, self.budget, pin=self.pin, attempts=self._record)
             except Exception as e:            # a defect: this session's failure, never the round's
                 logger.warning("distiller session failed: %s", type(e).__name__)
                 o = session.Outcome("failed", "internal")
@@ -520,7 +518,7 @@ class Distiller:
         try:
             if path.stat().st_size <= size:
                 return False
-            pairs, end = source.checkpoints(path, self._scanned.get(key) or source.cursor_at(path, size))
+            pairs, end = source.checkpoints(path, self._scanned.get(key) or source.cursor_at(path, size), limit=1)
         except source.TranscriptChanged:
             self._scanned.pop(key, None)
             return False

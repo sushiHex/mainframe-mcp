@@ -142,8 +142,6 @@ def test_status_search_capture_are_rest_only(cfg, capsys, tmp_path):
     note.write_text("## Summary\nqwen3 decided.\n", encoding="utf-8")
     assert cli.main(["capture", "--file", str(note), "--project", "p", "--title", "t"], config=cfg, http=http) == 0
     assert seen["project"] == "p" and seen["content"].startswith("## Summary")
-    # provenance is the CALLER, not the MCP tool name.
-    assert seen["captured_by"] == "cli"
     assert not any(p == "/mcp" for _, p, _, _ in http.calls)
 
 
