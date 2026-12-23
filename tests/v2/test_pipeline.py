@@ -386,7 +386,7 @@ def test_a_model_load_failure_fails_the_job_not_the_document(cfg, store, tmp_pat
     models` exercises through the daemon; this test exercises it directly
     through the pipeline, including the OOM case `is_device_failure` is
     documented to exclude — the one case a reload genuinely cannot fix."""
-    from mainframe.core.indexer import EmbedderUnavailable
+    from mainframe.core.device import ModelUnavailable
     from mainframe.core.models import Models
     from v2.conftest import FakeReranker
 
@@ -399,7 +399,7 @@ def test_a_model_load_failure_fails_the_job_not_the_document(cfg, store, tmp_pat
         models = Models(cfg, embedder_factory=_dead_factory, reranker_factory=lambda c: FakeReranker(top_k=3))
         pipe = IndexPipeline(Lanes(cfg), store, models, cfg, EventStore(tmp_path / "ev.db"))
 
-        with pytest.raises(EmbedderUnavailable, match=message):
+        with pytest.raises(ModelUnavailable, match=message):
             pipe.index([str(a)])
         assert store.ledger() == {}, "a load failure must not look like a successfully-processed file"
 

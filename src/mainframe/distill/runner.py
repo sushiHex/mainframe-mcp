@@ -298,8 +298,6 @@ def _ended(proc: subprocess.Popen, since: int, tree: set[int] | None, killed: bo
     return left == set()
 
 
-
-
 def _serve(proc, pumps, box: dict, over: threading.Event, timeout: float, cancel) -> str:
     """Waits for the child's end; the reason to stop it early, or ""."""
     deadline = time.monotonic() + timeout

@@ -24,7 +24,7 @@ from mainframe.core.secrets import scrub_secrets
 from mainframe.core.store import INDEX_DIRNAME, IndexStaleError, Store
 from mainframe.memory.capture import write_capture
 from mainframe.memory.lanes import Lanes, capture_id_of, safe_name
-from mainframe.service.events import EventStore
+from mainframe.service.events import EVENTS_DB, EventStore
 from mainframe.service.mutations import QueueStopped
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,7 @@ class Mainframe:
         self.mainframe_dir.mkdir(parents=True, exist_ok=True)
         self.lanes = Lanes(config)
         self.lanes.ensure_dirs()
-        self.events = events or EventStore(self.mainframe_dir / "events.db")
+        self.events = events or EventStore(self.mainframe_dir / EVENTS_DB)
         self.store = store or Store(db_path=self.mainframe_dir / INDEX_DIRNAME, embedding_dim=None,
                                     fingerprint=Store.fingerprint_from_config(config),
                                     **Store.search_kwargs_from_config(config))
@@ -71,10 +71,6 @@ class Mainframe:
         self.distiller = None        # attached by the daemon in a distill mode other than off
         self.warm_up = None          # the startup warm-up's PHASE while one runs; None otherwise
         self.started_at = datetime.now()
-
-    @classmethod
-    def from_config(cls, config: dict) -> "Mainframe":
-        return cls(config)
 
     # ---- reads ----
 
@@ -185,7 +181,7 @@ class Mainframe:
             "memory": {"mode": "published captures"},       # No counts: status reads cached health, never scans.
             "scope": {"include": self.config["paths"].get("include_projects", []),
                       "exclude": self.config["paths"].get("exclude_projects", []),
-                      "skipped_projects": getattr(self.lanes, "skipped_projects", 0)},
+                      "skipped_projects": self.lanes.skipped_projects},
             "distill": self._distill_status(),
             "recent_events": self.events.recent(20),
         }

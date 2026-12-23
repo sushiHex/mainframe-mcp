@@ -201,35 +201,31 @@ class Store:
         recognize."""
         return self.db_path.with_name(self.db_path.name + ".meta.json")
 
-    def _read_marker(self) -> dict | None:
-        embedded = (self.table.schema.metadata or {}).get(_NATIVE_FINGERPRINT) if self.table is not None else None
-        if embedded is not None:
-            try:
-                fingerprint = json.loads(embedded)
-                if not isinstance(fingerprint, dict) or not isinstance(fingerprint.get(ENCODING_FIELD), dict):
-                    raise ValueError('native identity is incomplete')
-            except (ValueError, TypeError):
-                fingerprint = {ENCODING_FIELD: 'unreadable native identity'}
-            return {'format_version': FORMAT_VERSION, 'fingerprint': fingerprint}
+    def _stored_fingerprint(self) -> dict:
+        """The settings that built these rows, {} when nothing recorded them. A
+        native index carries them in its own schema, any other in the marker."""
+        embedded = (self.table.schema.metadata or {}).get(_NATIVE_FINGERPRINT)
+        if embedded is None:
+            return self._marker_file().get("fingerprint") or {}
+        try:
+            fingerprint = json.loads(embedded)
+            if not isinstance(fingerprint, dict) or not isinstance(fingerprint.get(ENCODING_FIELD), dict):
+                raise ValueError('native identity is incomplete')
+        except (ValueError, TypeError):
+            return {ENCODING_FIELD: 'unreadable native identity'}
+        return fingerprint
+
+    def _marker_file(self) -> dict:
+        """The marker file as written, {} when absent, damaged, or not an object."""
         try:
             data = json.loads(self._marker_path().read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return None
+            return {}
         except (OSError, ValueError) as e:
             # A damaged marker records nothing about the rows, so it is treated
             # as absent: the current settings become the baseline again. It
             # cannot be evidence of anything else — nobody else writes here.
-            logger.warning(f"index marker unreadable ({e}); re-establishing the fingerprint baseline")
-            return None
-        return data if isinstance(data, dict) else None
-
-    def _marker_file(self) -> dict:
-        """The marker file as written ({} when absent, damaged, or not an object).
-        Read from the file itself, not `_read_marker`: a native index takes its
-        fingerprint from the table schema, and this field lives only here."""
-        try:
-            data = json.loads(self._marker_path().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            logger.warning(f"index marker unreadable ({e}); treated as absent")
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -257,8 +253,8 @@ class Store:
             data["chunker_revision"] = stored       # a fingerprint rewrite is not a re-chunk
         write_atomic(self._marker_path(), json.dumps(data, indent=2) + "\n")
 
-    def _note_drift(self, marker: dict | None):
-        stored = (marker or {}).get("fingerprint") or {}
+    def _note_drift(self):
+        stored = self._stored_fingerprint()
         if self.fingerprint is None:
             if ENCODING_FIELD in stored:
                 self.config_drift = {ENCODING_FIELD: [stored[ENCODING_FIELD], None]}
@@ -315,7 +311,7 @@ class Store:
                 logger.warning("index vector dim %d != configured %d — run a rebuild",
                                 on_disk, self.embedding_dim)
             self.embedding_dim = on_disk    # the index is truth
-            self._note_drift(self._read_marker())
+            self._note_drift()
         elif self.embedding_dim is not None:
             self._create_table(self.embedding_dim)
         else:
@@ -656,16 +652,6 @@ class Store:
         vec = vec.drop(columns=["vector"], errors="ignore")
         return vec.to_dict("records")
 
-    def explain_key_lookup(self, key: str):
-        """The query plan for a chunk_key point lookup (None if unsupported)."""
-        tbl = self.table
-        if tbl is None:
-            return None
-        try:
-            return tbl.search().where(f"chunk_key = '{key}'").limit(1).explain_plan()
-        except Exception:
-            return None
-
     @property
     def keyword_search(self) -> dict:
         """Whether the keyword backstop is answering.
@@ -695,20 +681,3 @@ class Store:
             logger.warning(f"index_health failed: {e}")
             return {"fragments": -1, "versions": -1, "rows": -1, "indexes": [],
                     "keyword_search": self.keyword_search}
-
-    def stats(self) -> dict:
-        empty = {"total_chunks": 0, "by_lane": {}, "by_source_type": {}, "unique_docs": 0}
-        tbl = self.table
-        if tbl is None:
-            return empty
-        try:
-            if tbl.count_rows() == 0:
-                return empty
-            df = self._scan(["lane", "source_type", "doc_path"], table=tbl)
-            return {"total_chunks": len(df),
-                    "by_lane": {str(k): int(v) for k, v in df["lane"].value_counts().items()},
-                    "by_source_type": {str(k): int(v) for k, v in df["source_type"].value_counts().items()},
-                    "unique_docs": int(df["doc_path"].nunique())}
-        except Exception as e:
-            logger.warning(f"stats failed: {e}")
-            return empty

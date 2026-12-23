@@ -20,11 +20,7 @@ import warnings
 import torch
 from sentence_transformers import CrossEncoder
 
-from mainframe.core.qwen import (
-    _QWEN3_QUERY_CHAR_CLAMP,
-    qwen3_pair_text,
-    tokenize_with_suffix,
-)
+from mainframe.core.qwen import qwen3_pair_text, tokenize_with_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -127,14 +123,11 @@ class Reranker:
 
         A CUDA OOM mid-batch degrades to item-at-a-time scoring instead of
         killing the search."""
-        instruction = self.instruction
-        step = _QWEN3_BATCH_SIZE
-        order = list(range(len(texts)))
         scores = [0.0] * len(texts)
 
-        def _forward(idx: list[int]) -> None:
+        def _forward(idx) -> None:
             batch = [
-                _QWEN3_PREFIX + qwen3_pair_text(query, texts[j], instruction) + _QWEN3_SUFFIX
+                _QWEN3_PREFIX + qwen3_pair_text(query, texts[j], self.instruction) + _QWEN3_SUFFIX
                 for j in idx
             ]
             inputs = tokenize_with_suffix(self.tokenizer, batch, _QWEN3_SUFFIX,
@@ -151,8 +144,8 @@ class Reranker:
             for j, p in zip(idx, probs):
                 scores[j] = p
 
-        for i in range(0, len(order), step):
-            idx = order[i:i + step]
+        for i in range(0, len(texts), _QWEN3_BATCH_SIZE):
+            idx = range(len(texts))[i:i + _QWEN3_BATCH_SIZE]
             try:
                 _forward(idx)
             except torch.cuda.OutOfMemoryError:

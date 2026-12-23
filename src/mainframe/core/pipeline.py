@@ -13,9 +13,8 @@ from itertools import zip_longest
 from pathlib import Path
 
 from mainframe.core.chunker import CHUNKER_REVISION
-from mainframe.core.classify import declared_kind_of
-from mainframe.core.indexer import (UNCHANGED, VANISHED, DocFailure, EmbedderUnavailable, chunk_document,
-                                    prepare_document)
+from mainframe.core.classify import CAPTURE_LANE, declared_kind_of
+from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, chunk_document, prepare_document
 from mainframe.core.paths import canonical, dir_prefix, doc_id
 
 logger = logging.getLogger(__name__)
@@ -274,37 +273,16 @@ class IndexPipeline:
         docs = []
         deleted_paths = list(deleted_paths)
         ctx = self._ctx()
-        # Built once per batch, not per document: this is the ONLY thing that
-        # runs under the model lock. Everything `prepare_document` does before
-        # calling it — file read, hash, secret scrub, frontmatter split,
-        # chunking, and (when enabled) the contextualizer's API round-trip —
-        # now runs outside `Models.invoke`, so a search's query embedding and
-        # rerank no longer queue behind a batch's disk/CPU/network work, and
-        # an unchanged file (the known_hash check, also outside the lock) never
-        # takes the lock or forces a model load at all.
-        #
-        # It also has to tell "the model was never resolved" apart from "the
-        # model ran and failed" — `prepare_document` cannot, since both arrive
-        # as a plain exception out of one opaque call. `entered` witnesses
-        # whether `Models.invoke` ever got as far as calling `run` (it does
-        # not, when `_get` fails outright); `models.loaded` catches the other
-        # half, where `run` DID execute once before a device fault, but the
-        # post-invalidate reload inside `invoke` then also failed to produce a
-        # model. Either way there is no model to blame this document on.
+
         def embed(texts):
-            entered = False
-
-            def run(model):
-                nonlocal entered
-                entered = True
-                return model.embed(texts)
-
-            try:
-                return self.models.invoke("embedder", run)
-            except Exception as e:
-                if not entered or not self.models.loaded("embedder"):
-                    raise EmbedderUnavailable(str(e)) from e
-                raise
+            # The ONLY thing that runs under the model lock. Everything
+            # `prepare_document` does before calling it — file read, hash,
+            # secret scrub, frontmatter split, chunking, and (when enabled) the
+            # contextualizer's API round-trip — runs outside `Models.invoke`, so
+            # a search's query embedding and rerank never queue behind a batch's
+            # disk/CPU/network work, and an unchanged file never takes the lock
+            # or forces a model load at all.
+            return self.models.invoke("embedder", lambda model: model.embed(texts))
 
         for lf in chunk:
             out = prepare_document(lf, self.chunk_cfg, embed, known_hash=None if lf.path in force else ledger.get(lf.path),
@@ -317,7 +295,7 @@ class IndexPipeline:
                 # Captures do not live under repos_dir, so its absence never
                 # suspends their pruning (#79).
                 if (not self.ledger_degraded and lf.path in ledger
-                        and (not rep.prune_skipped or lf.path.startswith(self._capture_prefix()))):
+                        and (not rep.prune_skipped or lf.lane == CAPTURE_LANE)):
                     deleted_paths.append(lf.path)
             elif out is UNCHANGED:
                 rep.unchanged += 1

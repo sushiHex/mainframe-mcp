@@ -10,6 +10,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from mainframe.app import Mainframe
+from mainframe.core.device import ModelUnavailable
 from mainframe.service import daemon as dmod
 from mainframe.service.daemon import LOCK_HELD_EXIT, Daemon, read_discovery, write_discovery
 from mainframe.service.events import EventStore
@@ -43,7 +44,7 @@ def test_healthz_never_touches_models(cfg, store, tmp_path, monkeypatch):
     proves it ran and that its failure never reached /healthz."""
     write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
     d = _daemon(cfg, store, tmp_path)
-    monkeypatch.setattr(type(d.app.models), "_get", _raises(RuntimeError("touched")))
+    monkeypatch.setattr(type(d.app.models), "_get", _raises(ModelUnavailable("touched")))
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         r = c.get("/healthz")
         assert r.status_code == 200

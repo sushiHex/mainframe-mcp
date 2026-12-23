@@ -96,7 +96,7 @@ def test_open_existing_index_refuses_missing_and_empty(cfg, tmp_path, store, fak
     files = [LaneFile(canonical(write_md(tmp_path / "repos" / "p" / "docs" / "a.md", "# a\n\ntext a qwen.\n")), "knowledge", "p")]
     ev.rebuild_index(store, fake_embedder, files, cfg["chunker"])
     opened = ev.open_existing_index(store.db_path, 64, cfg)             # populated -> OK
-    assert opened.stats()["total_chunks"] == 1
+    assert opened.count_rows() == 1
 
 
 def test_evaluate_via_daemon_scores_from_search_results():

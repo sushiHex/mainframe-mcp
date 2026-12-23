@@ -1,6 +1,6 @@
-from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, EmbedderUnavailable, LaneFile, prepare_document
+from mainframe.core.device import ModelUnavailable
+from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, DocRows, LaneFile, prepare_document
 from mainframe.core.paths import canonical, doc_id, chunk_key
-from mainframe.core.indexer import DocRows
 from v2.helpers import write_md
 
 CHUNK = {"chunk_size": 256, "overlap_ratio": 0.35}
@@ -46,21 +46,20 @@ def test_a_device_failure_propagates_but_an_ordinary_one_becomes_a_docfailure(tm
     assert isinstance(ordinary, DocFailure) and "embed: token id out of range" in ordinary.error
 
 
-def test_embedder_unavailable_propagates_unlike_an_ordinary_failure(tmp_path, fake_embedder):
-    """`EmbedderUnavailable` is the `embed` callable's own way of saying the
-    model was never resolved at all (see `core/pipeline.py`'s `embed`
-    closure) — it must propagate exactly like a device fault, never becoming
-    a `DocFailure`, even though its message matches no CUDA/driver pattern
-    `is_device_failure` would recognize."""
+def test_an_unavailable_model_propagates_unlike_an_ordinary_failure(tmp_path, fake_embedder):
+    """`ModelUnavailable` is the registry saying there was no model to run: it
+    must propagate exactly like a device fault, never becoming a `DocFailure`,
+    even though its message matches no CUDA/driver pattern `is_device_failure`
+    would recognize."""
     import pytest
 
     p = write_md(tmp_path / "a.md", "# A\n\nbody text here.\n")
     lf = LaneFile(path=canonical(p), lane="knowledge", project="x")
 
     def unavailable(texts):
-        raise EmbedderUnavailable("embedder unavailable: no weights on disk; retry in 900s")
+        raise ModelUnavailable("embedder unavailable: no weights on disk; retry in 900s")
 
-    with pytest.raises(EmbedderUnavailable, match="no weights on disk"):
+    with pytest.raises(ModelUnavailable, match="no weights on disk"):
         prepare_document(lf, CHUNK, unavailable)
 
 
