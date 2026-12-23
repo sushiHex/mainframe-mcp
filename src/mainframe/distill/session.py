@@ -30,8 +30,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from mainframe.core import secrets as secrets_mod
+from mainframe.core.paths import in_git_checkout
 from mainframe.core.secrets import scrub_secrets
-from mainframe.distill import loop, runner, source
+from mainframe.distill import MODELS, loop, runner, source
 from mainframe.memory.atomic import write_atomic
 
 SCHEMA = 1
@@ -115,13 +116,13 @@ def summary_name(n: int) -> str:
     return f"summary-{n:03d}.md"
 
 
+def state_name(n: int) -> str | None:
+    """The file holding the state after step `n`; None before the first."""
+    return f"state-{n:02d}.json" if n else None
+
+
 def write_summary(directory: Path, n: int, s: source.Summary, text: str):
     write_atomic(Path(directory) / summary_name(n), f"<!-- {s.timestamp} {s.uuid} -->\n{text}")
-
-
-def in_git_checkout(path) -> bool:
-    path = Path(path).resolve()
-    return any((p / ".git").exists() for p in (path, *path.parents))
 
 
 def new_output(out) -> Path:
@@ -168,7 +169,7 @@ def loop_sha256() -> str:
     return _source_sha256(loop)
 
 
-def running_pin(extract_model: str = "haiku", audit_model: str = "sonnet") -> tuple[str, str]:
+def running_pin(extract_model: str = MODELS[0], audit_model: str = MODELS[1]) -> tuple[str, str]:
     """(prompt version, pin_sha256): everything that shapes what a step does
     with a summary. The loop's source, the child's system prompt and
     isolation arguments, the model names and the scrubber's source: a session
@@ -241,6 +242,15 @@ def _foreign(meta: dict, f) -> str:
     return ""
 
 
+def sessions_root(config) -> Path:
+    """Where the worker keeps its records, one directory per session."""
+    return Path(config["paths"]["mainframe_dir"]) / "distill" / "sessions"
+
+
+def is_session_id(name) -> bool:
+    return isinstance(name, str) and _ID.fullmatch(name) is not None
+
+
 def scan(root) -> tuple[list[str], list[str]]:
     """(session ids, every other name): the sessions directory holds nothing else."""
     root = Path(root)
@@ -248,7 +258,7 @@ def scan(root) -> tuple[list[str], list[str]]:
         return [], []
     ids, other = [], []
     for p in sorted(root.iterdir(), key=lambda p: p.name):
-        (ids if _ID.fullmatch(p.name) and p.is_dir() else other).append(p.name)
+        (ids if is_session_id(p.name) and p.is_dir() else other).append(p.name)
     return ids, other
 
 
@@ -259,7 +269,7 @@ def create(root, session_id: str, project: str, transcript, pin: tuple[str, str]
     on the handle its identity is taken from (NotOwned). `admission` is the
     worker's take-up sequence number; with `taken_up_at` (UTC) it is what the
     experiment selects sessions by."""
-    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
+    if not is_session_id(session_id):
         raise ValueError(f"not a session id: {session_id!r}")
     root = Path(root)
     final = root / session_id
@@ -286,15 +296,11 @@ def create(root, session_id: str, project: str, transcript, pin: tuple[str, str]
     return Session(final, meta, loop.new_state())
 
 
-def is_session_id(name) -> bool:
-    return isinstance(name, str) and _ID.fullmatch(name) is not None
-
-
 def _n(v) -> bool:
     return type(v) is int and v >= 0
 
 
-def _invalid(meta, session_id: str, project, transcript) -> str:
+def _invalid(meta, session_id: str) -> str:
     if not isinstance(meta, dict):
         return "session.json is not an object"
     if meta.get("schema") != SCHEMA:
@@ -315,12 +321,8 @@ def _invalid(meta, session_id: str, project, transcript) -> str:
         return "malformed session.json"
     if len(set(cur["seen"])) != len(cur["seen"]) or len(cur["seen"]) != steps:
         return "cursor does not match the steps"
-    if meta.get("state") != (f"state-{steps:02d}.json" if steps else None):
+    if meta.get("state") != state_name(steps):
         return "state does not match the steps"
-    if project is not None and meta["project"] != project:
-        return "bound to another project"
-    if transcript is not None and meta["transcript"] != source._path(transcript):
-        return "bound to another transcript"
     return ""
 
 
@@ -384,31 +386,17 @@ def _bad_logs(run: Path, meta: dict) -> str:
     return ""
 
 
-def load(root, session_id: str, project: str | None = None, transcript=None) -> Session:
+def load(root, session_id: str) -> Session:
     """The committed record, or one marked blocked with the reason; never
     raises for what is on disk, and never writes: safe for any reader beside
     the worker. What an uncommitted step left is simply not read."""
-    return _load(root, session_id, project, transcript)
-
-
-def recover(root, session_id: str, project: str | None = None, transcript=None) -> Session:
-    """`load`, then, for a valid record, what an uncommitted step left is cut
-    off at once, so the files on disk are the commit whether or not another
-    step ever runs. The writer's call: only the worker recovers."""
-    s = _load(root, session_id, project, transcript)
-    if not s.blocked:
-        _tidy(s)
-    return s
-
-
-def _load(root, session_id: str, project, transcript) -> Session:
     d = Path(root) / str(session_id)
-    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
+    if not is_session_id(session_id):
         return Session(d, {}, None, blocked="not a session id")
     meta = {}
     try:
         meta = json.loads((d / "session.json").read_text(encoding="utf-8"))
-        why = _invalid(meta, session_id, project, transcript)
+        why = _invalid(meta, session_id)
         if why:
             return Session(d, meta if isinstance(meta, dict) else {}, None, blocked=why)
         state = loop.new_state()
@@ -424,6 +412,16 @@ def _load(root, session_id: str, project, transcript) -> Session:
     except Exception as e:      # RecursionError from a deep value included: one bad ledger, never the caller
         return Session(d, meta if isinstance(meta, dict) else {}, None, blocked=f"unreadable: {type(e).__name__}")
     return Session(d, meta, state)
+
+
+def recover(root, session_id: str) -> Session:
+    """`load`, then, for a valid record, what an uncommitted step left is cut
+    off at once, so the files on disk are the commit whether or not another
+    step ever runs. The writer's call: only the worker recovers."""
+    s = load(root, session_id)
+    if not s.blocked:
+        _tidy(s)
+    return s
 
 
 def _snapshot(s: Session) -> dict:
@@ -455,8 +453,7 @@ def _rebuilt(files: dict, steps: int) -> list[dict]:
     states = [loop.new_state()]
     for n in range(1, steps + 1):
         text = files[f"summaries/{summary_name(n)}"].decode("utf-8").split("\n", 1)[1]
-        state = json.loads(json.dumps(states[-1]))          # a copy: each step's state is kept
-        state, _ = loop.step(state, text, n, lambda _p, r=replies[(n, "extract")]: r,
+        state, _ = loop.step(states[-1], text, n, lambda _p, r=replies[(n, "extract")]: r,     # works on a copy
                              lambda _p, r=replies[(n, "audit")]: r)
         states.append(state)
     return states
@@ -484,17 +481,15 @@ def _cut(files: dict, meta: dict, state: dict, until: datetime) -> dict:
     calls = b"".join(raw for raw in files[f"{RUN}/calls.jsonl"].splitlines(keepends=True)
                      if json.loads(raw)["summary"] <= k)
     steps = b"".join(step_lines[:k])
-    cut = {rel: body for rel, body in files.items() if not rel.startswith("summaries/")}
-    for n in range(1, k + 1):
-        cut[f"summaries/{summary_name(n)}"] = files[f"summaries/{summary_name(n)}"]
-    cut[f"{RUN}/calls.jsonl"], cut[f"{RUN}/steps.jsonl"] = calls, steps
-    cut[f"{RUN}/state.json"] = json.dumps(states[k], indent=1, ensure_ascii=False).encode("utf-8")
     # The cut's own session.json: what a reader needs to know it is a cut.
     # The cursor of step k is not kept by the record, so none is claimed.
-    cut["session.json"] = json.dumps(dict(meta, steps=k, state=f"state-{k:02d}.json" if k else None,
-                                          logs={"calls": len(calls), "steps": len(steps)}, cursor=None,
-                                          export_until=until.isoformat()), indent=1).encode("utf-8")
-    return cut
+    cut_meta = dict(meta, steps=k, state=state_name(k), logs={"calls": len(calls), "steps": len(steps)},
+                    cursor=None, export_until=until.isoformat())
+    kept = [f"summaries/{summary_name(n)}" for n in range(1, k + 1)]
+    return {"session.json": json.dumps(cut_meta, indent=1).encode("utf-8"),
+            **{rel: files[rel] for rel in kept},
+            f"{RUN}/calls.jsonl": calls, f"{RUN}/steps.jsonl": steps,
+            f"{RUN}/state.json": json.dumps(states[k], indent=1, ensure_ascii=False).encode("utf-8")}
 
 
 def export(root, session_id: str, out, until: datetime | None = None) -> Path:
@@ -572,7 +567,7 @@ def _commit(s: Session, n: int, summary: source.Summary, text: str, state: dict,
     _truncate(s.run / "calls.jsonl", logs["calls"])
     _truncate(s.run / "steps.jsonl", logs["steps"])
     write_summary(s.dir / "summaries", n, summary, text)
-    name = f"state-{n:02d}.json"
+    name = state_name(n)
     write_atomic(s.run / name, json.dumps(state, indent=1, ensure_ascii=False))
     calls_end = _append(s.run / "calls.jsonl", calls)
     steps_end = _append(s.run / "steps.jsonl", [dict(step_line(n, state, report), committed_at=_now())])
@@ -599,7 +594,7 @@ def bind(s: Session, project: str, transcript, cwd) -> Outcome | None:
     return _mark(s, "blocked", why) if why else None
 
 
-def apply_next(s: Session, call, budget, extract_model: str = "haiku", audit_model: str = "sonnet",
+def apply_next(s: Session, call, budget, extract_model: str = MODELS[0], audit_model: str = MODELS[1],
                pin: tuple[str, str] | None = None, attempts=None) -> Outcome:
     """Apply the next summary of the session's transcript, if any, and commit
     it. `call(model, prompt)` is `claude_call`'s shape; every attempt is

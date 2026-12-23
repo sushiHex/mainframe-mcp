@@ -197,7 +197,7 @@ def run_restarting(root, t, model, b, limit=40):
     for _ in range(limit):
         try:
             if s is None:
-                s = session.recover(root, SID, "alpha", t)
+                s = session.recover(root, SID)
                 assert not s.blocked, s.blocked
             if session.apply_next(s, model, b).kind == "idle":
                 return s
@@ -246,7 +246,7 @@ def test_a_transcript_replaced_past_the_checkpoint_marks_the_session_changed(tmp
     assert after["meta"]["status"] == "changed" and after["meta"]["reason"]
     after["meta"].update(status="active", reason="")
     assert after == before                            # nothing retired, nothing lost
-    again = session.load(root, SID, "alpha", t)
+    again = session.load(root, SID)
     assert session.apply_next(again, model, b).kind == "changed" and len(model.attempts) == 4
 
 
@@ -315,7 +315,7 @@ def test_a_session_pinned_to_other_prompts_is_frozen_not_continued(tmp_path):
     session.apply_next(s, model, b)
     o = session.apply_next(s, model, b, pin=("0.0", "f" * 64))
     assert o.kind == "frozen" and len(model.attempts) == 2
-    assert session.load(root, SID, "alpha", t).status == "frozen"
+    assert session.load(root, SID).status == "frozen"
 
 
 def corrupt_json(s):
@@ -374,7 +374,6 @@ def state_value(**fields):
 @pytest.mark.parametrize("damage", [corrupt_json, edit(schema=2), edit(session=OTHER), edit(steps=2),
                                     edit(status="paused"), edit(steps=True), edit(state="state-09.json"),
                                     edit(cursor={"offset": 1, "head": "", "tail": "", "seen": []}),
-                                    edit(project="beta"), edit(transcript="C:/elsewhere/t.jsonl"),
                                     remove("state-01.json"), shorten,
                                     log_length("calls", to=0), log_length("steps", to=0),
                                     log_length("calls", delta=-3), log_length("steps", delta=-1),
@@ -394,7 +393,7 @@ def test_a_damaged_record_is_blocked_kept_and_never_reinitialised(tmp_path, dama
     session.apply_next(s, Model(), b)
     damage(s)
     kept = (s.dir / "session.json").read_bytes()
-    loaded = session.load(root, SID, "alpha", t)
+    loaded = session.load(root, SID)
     assert loaded.status == "blocked" and loaded.blocked
     model = Model()
     assert session.apply_next(loaded, model, b).kind == "blocked" and model.attempts == []
@@ -407,8 +406,8 @@ def test_one_blocked_session_leaves_the_others_running(tmp_path):
     root, t, s, b = new(tmp_path)
     other = session.create(root, OTHER, "alpha", transcript(tmp_path / "t2.jsonl"), cwd=CWD)
     corrupt_json(s)
-    assert session.load(root, SID, "alpha", t).status == "blocked"
-    assert session.apply_next(session.load(root, OTHER, "alpha", tmp_path / "t2.jsonl"), Model(), b).kind == "step"
+    assert session.load(root, SID).status == "blocked"
+    assert session.apply_next(session.load(root, OTHER), Model(), b).kind == "step"
     assert other.dir.is_dir()
 
 
@@ -461,7 +460,7 @@ def test_recover_cuts_what_an_uncommitted_step_left(tmp_path, monkeypatch):
         with pytest.raises(Crash):
             session.apply_next(s, Model(), b)
     assert len(list((s.dir / "summaries").iterdir())) == 2          # the crash left step 2's files
-    loaded = session.recover(root, SID, "alpha", t)
+    loaded = session.recover(root, SID)
     assert not loaded.blocked and loaded.meta["steps"] == 1
     assert {p: (s.run / p).read_bytes() for p in want} == want
     assert sorted(p.name for p in (s.dir / "summaries").iterdir()) == ["summary-001.md"]
@@ -504,7 +503,7 @@ def test_a_step_interrupted_before_its_commit_exports_only_what_was_committed(tm
 
     def no_call(*a, **kw):
         raise AssertionError("no model call after the crash")
-    loaded = session.load(root, SID, "alpha", t)
+    loaded = session.load(root, SID)
     assert session.apply_next(loaded, no_call, b, pin=("0.0", "f" * 64)).kind == "frozen"
     out = session.export(root, SID, tmp_path / "export")
     assert out == tmp_path / "export" / SID
@@ -579,11 +578,15 @@ def test_a_cwd_changed_past_the_head_blocks_before_anything_is_read(tmp_path):
     assert (o.kind, o.category, model.attempts) == ("blocked", "transcript cwd differs", [])
 
 
-def test_a_record_bound_to_another_project_path_is_blocked(tmp_path):
+@pytest.mark.parametrize("found, why", [({"project": "beta"}, "bound to another project"),
+                                        ({"transcript": "C:/elsewhere/t.jsonl"}, "bound to another transcript"),
+                                        ({"cwd": "C:/work/elsewhere"}, "bound to another project path")])
+def test_a_record_bound_to_something_else_is_blocked(tmp_path, found, why):
     root, t, s, b = new(tmp_path)
-    assert session.bind(s, "alpha", t, CWD) is None
-    assert session.bind(s, "alpha", t, "C:/work/elsewhere").kind == "blocked"
-    assert session.load(root, SID, "alpha", t).meta["reason"] == "bound to another project path"
+    own = {"project": "alpha", "transcript": t, "cwd": CWD}
+    assert session.bind(s, **own) is None
+    assert session.bind(s, **dict(own, **found)).kind == "blocked"
+    assert session.load(root, SID).meta["reason"] == why
 
 
 def test_the_pin_covers_the_runner_the_models_and_the_scrubber(tmp_path, monkeypatch):
@@ -624,10 +627,10 @@ def test_load_never_writes_and_recover_cuts_what_an_uncommitted_step_left(tmp_pa
         with pytest.raises(Crash):
             session.apply_next(s, Model(), b)
     before = {p: p.read_bytes() for p in s.dir.rglob("*") if p.is_file()}
-    loaded = session.load(root, SID, "alpha", t)
+    loaded = session.load(root, SID)
     assert not loaded.blocked and loaded.meta["steps"] == 1
     assert {p: p.read_bytes() for p in s.dir.rglob("*") if p.is_file()} == before
-    recovered = session.recover(root, SID, "alpha", t)
+    recovered = session.recover(root, SID)
     assert not recovered.blocked and sorted(p.name for p in (s.dir / "summaries").iterdir()) == ["summary-001.md"]
 
 
@@ -635,8 +638,8 @@ def test_every_committed_summary_must_exist_not_only_the_latest(tmp_path):
     root, t, s, b = new(tmp_path)
     session.apply_next(s, Model(), b), session.apply_next(s, Model(), b)
     (s.dir / "summaries" / "summary-001.md").unlink()
-    assert session.load(root, SID, "alpha", t).blocked == "summary missing"
-    assert session.recover(root, SID, "alpha", t).blocked == "summary missing"
+    assert session.load(root, SID).blocked == "summary missing"
+    assert session.recover(root, SID).blocked == "summary missing"
 
 
 def test_export_until_keeps_the_steps_committed_by_then_and_rebuilds_their_state(tmp_path, monkeypatch, capsys):

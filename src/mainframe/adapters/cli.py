@@ -16,6 +16,7 @@ from xml.sax.saxutils import escape
 import httpx
 
 from mainframe.config import load_config
+from mainframe.distill import MODELS
 from mainframe.memory.capture import KINDS
 from mainframe.service.discovery import (LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, auth_headers, base_url, lock_path,
                                          probe, read_discovery)
@@ -535,8 +536,8 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
     dr.add_argument("--out", required=True, help="new directory outside Git; it will hold session text")
     dr.add_argument("--runs", type=int, default=1, help="independent runs per transcript (default 1)")
     dr.add_argument("--first", type=int, default=0, help="only the first N summaries (default: all)")
-    dr.add_argument("--extract-model", default="haiku")
-    dr.add_argument("--audit-model", default="sonnet")
+    dr.add_argument("--extract-model", default=MODELS[0])
+    dr.add_argument("--audit-model", default=MODELS[1])
     de = dsub.add_parser("export", help="copy one shadow session's committed record, and nothing a step "
                                         "left uncommitted, into a new directory outside Git, for scoring")
     de.add_argument("session", help="the session id")
@@ -555,8 +556,7 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
                 until = datetime.fromisoformat(args.until)
                 if until.tzinfo is None:
                     raise ValueError("--until needs its zone: a UTC time such as 2026-12-31T23:59:59Z")
-            d = distill_session.export(Path(config["paths"]["mainframe_dir"]) / "distill" / "sessions",
-                                       args.session, args.out, until=until)
+            d = distill_session.export(distill_session.sessions_root(config), args.session, args.out, until=until)
         except (ValueError, OSError) as e:
             print(f"mainframe: export refused ({e})", file=sys.stderr)
             return 1
