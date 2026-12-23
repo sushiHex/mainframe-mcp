@@ -9,13 +9,14 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 
 from mainframe.core.chunker import CHUNKER_REVISION
 from mainframe.core.classify import declared_kind_of
 from mainframe.core.indexer import (UNCHANGED, VANISHED, DocFailure, EmbedderUnavailable, chunk_document,
                                     prepare_document)
-from mainframe.core.paths import canonical, doc_id
+from mainframe.core.paths import canonical, dir_prefix, doc_id
 
 logger = logging.getLogger(__name__)
 
@@ -132,16 +133,13 @@ class IndexPipeline:
             # says nothing about them and a retracted one still leaves the index.
             logger.warning(f"rescan: repos_dir {self.lanes.repos_dir} is unavailable; skipping prune "
                            "of its knowledge so an absent root cannot wipe the index")
-            prefixes = ((canonical(self.lanes.capture_dir(project)).rstrip("/") + "/",)
-                        if project is not None else (self._capture_root(),))
-            vanished = [p for p in known if p.startswith(prefixes) and self.lanes.resolve(p) is None]
+            prunable = (self._capture_prefix(project),)
         elif project is not None:
             # The project's captures too: a retracted one (moved into quarantine/) no longer resolves.
-            prefixes = (canonical(self.lanes.repos_dir / project).rstrip("/") + "/",
-                        canonical(self.lanes.capture_dir(project)).rstrip("/") + "/")
-            vanished = [p for p in known if p.startswith(prefixes) and self.lanes.resolve(p) is None]
+            prunable = (dir_prefix(self.lanes.repos_dir / project), self._capture_prefix(project))
         else:
-            vanished = [p for p in known if self.lanes.resolve(p) is None]
+            prunable = ("",)
+        vanished = [p for p in known if p.startswith(prunable) and self.lanes.resolve(p) is None]
         # Only a full rescan compares: it is the one run that sees every lane file.
         # An unavailable root is not compared at all: its rows are kept but never examined.
         t_compare = time.monotonic()
@@ -160,8 +158,9 @@ class IndexPipeline:
         self.events.emit("index.rescan", project=project, **rep.as_dict())
         return rep
 
-    def _capture_root(self) -> str:
-        return canonical(self.lanes.mainframe_dir / "captures").rstrip("/") + "/"
+    def _capture_prefix(self, project: str | None = None) -> str:
+        """The path prefix of the capture lane, or of one project's captures."""
+        return dir_prefix(self.lanes.captures if project is None else self.lanes.capture_dir(project))
 
     def _reclassify(self, project: str | None) -> frozenset:
         """Capture docs whose rows say `session` but whose file now declares a
@@ -172,9 +171,8 @@ class IndexPipeline:
         except Exception as e:
             logger.warning(f"rescan: reclassification scan failed ({e}); nothing forced")
             return frozenset()
-        prefix = None if project is None else canonical(self.lanes.capture_dir(project)).rstrip("/") + "/"
-        return frozenset(p for p in paths
-                         if (prefix is None or p.startswith(prefix)) and declared_kind_of(p) != "session")
+        prefix = self._capture_prefix(project)
+        return frozenset(p for p in paths if p.startswith(prefix) and declared_kind_of(p) != "session")
 
     def _rechunk_set(self, lanefiles: list, known: dict) -> tuple[frozenset, bool]:
         """(docs to force, complete): indexed docs whose stored chunk layout
@@ -256,13 +254,7 @@ class IndexPipeline:
         todo = sorted(todo, key=lambda f: f.path)
         deleted = sorted(set(deleted))
         rep.files = len(todo)
-        file_batches = list(_chunks(todo, self.batch_cap))
-        del_batches = list(_chunks(deleted, self.batch_cap))
-        for i in range(max(len(file_batches), len(del_batches))):
-            chunk = file_batches[i] if i < len(file_batches) else []
-            dels = del_batches[i] if i < len(del_batches) else []
-            if not chunk and not dels:
-                continue
+        for chunk, dels in zip_longest(_chunks(todo, self.batch_cap), _chunks(deleted, self.batch_cap), fillvalue=[]):
             self._run_batch(chunk, dels, ledger, rep, force)
             rep.batches += 1
         if rep.changed:
@@ -325,7 +317,7 @@ class IndexPipeline:
                 # Captures do not live under repos_dir, so its absence never
                 # suspends their pruning (#79).
                 if (not self.ledger_degraded and lf.path in ledger
-                        and (not rep.prune_skipped or lf.path.startswith(self._capture_root()))):
+                        and (not rep.prune_skipped or lf.path.startswith(self._capture_prefix()))):
                     deleted_paths.append(lf.path)
             elif out is UNCHANGED:
                 rep.unchanged += 1

@@ -270,7 +270,7 @@ def test_a_link_within_the_project_enumerates_the_file_once(cfg):
 
 def test_a_capture_link_out_of_the_lane_is_not_enumerated(cfg, tmp_path):
     """The capture lane is flat, so only a FILE link can leave it — which needs
-    a privilege Windows does not grant by default. `_within` below carries the
+    a privilege Windows does not grant by default. The next test carries the
     unconditional coverage of the shared predicate."""
     L = Lanes(cfg)
     outside = write_md(tmp_path / "outside" / "secret.md", "# secret\n")
@@ -285,21 +285,20 @@ def test_a_capture_link_out_of_the_lane_is_not_enumerated(cfg, tmp_path):
     assert L.resolve(link) is None
 
 
-def test_within_is_a_prefix_test_on_whole_segments(cfg):
-    """The containment predicate both enumerators share. Whole segments, or
+def test_containment_is_a_prefix_test_on_whole_segments():
+    """The containment predicate every lane rule shares. Whole segments, or
     `repos/proj-old` would count as inside `repos/proj`."""
-    W = Lanes(cfg)._within
-    assert W("c:/repos/proj", "c:/repos/proj") is True
-    assert W("c:/repos/proj/", "c:/repos/proj/docs/a.md") is True
-    assert W("c:/repos/proj", "c:/repos/proj-old/docs/a.md") is False
-    assert W("c:/repos/proj", "c:/repos/other/docs/a.md") is False
-    assert W("c:/repos/proj", "c:/secrets/x.md") is False
-    # Folding case and separators is `canonical()`'s job, not `_within`'s —
-    # `_within` compares strings that are already canonical. Windows normcase
-    # makes these one path; on POSIX they are genuinely two, so asserting True
-    # unconditionally was asserting the platform rather than the contract.
-    folded = os.path.normcase("C:\\repos\\Proj").replace("\\", "/")
-    assert W(folded, "c:/repos/proj/docs/a.md") is (os.name == "nt")
+    rel = Lanes._rel_parts
+    assert rel("c:/repos/proj", "c:/repos/proj") == ()
+    assert rel("c:/repos/proj/docs/a.md", "c:/repos/proj/") == ("docs", "a.md")
+    assert rel("c:/repos/proj-old/docs/a.md", "c:/repos/proj") is None
+    assert rel("c:/repos/other/docs/a.md", "c:/repos/proj") is None
+    assert rel("c:/secrets/x.md", "c:/repos/proj") is None
+    # Windows folds case, so these are one path; on POSIX they are genuinely
+    # two, and asserting a match unconditionally would assert the platform
+    # rather than the contract.
+    inside = rel("c:/repos/proj/docs/a.md", "C:\\repos\\Proj")
+    assert inside == (("docs", "a.md") if os.name == "nt" else None)
 
 
 def test_resolve_capture_lane_and_scope(cfg):

@@ -16,6 +16,11 @@ def canonical(path) -> str:
     return p.replace("\\", "/")
 
 
+def dir_prefix(path) -> str:
+    """What every canonical path under the directory `path` starts with."""
+    return canonical(path).rstrip("/") + "/"
+
+
 def doc_id(canonical_path: str) -> str:
     """32-hex (128-bit) identity of a canonical path."""
     return hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()[:32]
