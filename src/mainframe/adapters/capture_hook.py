@@ -34,14 +34,13 @@ import sys
 from datetime import datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
-from types import SimpleNamespace
 
 from mainframe.config import DEFAULTS, load_config
 from mainframe.distill import CHILD_ENV
-from mainframe.memory.capture import write_capture
+from mainframe.memory.capture import short_id, write_capture
 from mainframe.memory.frontmatter import split
 from mainframe.memory.lanes import ADHOC_PROJECT, OVERFLOW, SAFE_NAME_RE, Lanes
-from mainframe.service.events import EventStore
+from mainframe.service.events import EVENTS_DB, EventStore
 
 CAPTURED_BY = "hook"
 LOG_NAME = "hook.log"
@@ -253,8 +252,7 @@ def _captured_through(lanes: Lanes, sid8: str) -> frozenset:
     session only adds uuids its transcript does not contain."""
     if not sid8:
         return frozenset()
-    root = lanes.mainframe_dir / "captures"
-    files = [*root.glob(f"*/*-{sid8}-*.md"), *root.glob(f"*/{OVERFLOW}/*-{sid8}-*.md")]
+    files = [*lanes.captures.glob(f"*/*-{sid8}-*.md"), *lanes.captures.glob(f"*/{OVERFLOW}/*-{sid8}-*.md")]
     return frozenset(filter(None, (split(p.read_text(encoding="utf-8", errors="replace"))[0].get("through")
                                    for p in files)))
 
@@ -270,14 +268,13 @@ def capture_segment(config: dict, event: dict, now: datetime | None = None) -> d
     """Gate and act for one hook event; the decision is the return value.
     Raises only on a bug -- `main` is the never-raise boundary."""
     cap, lanes, now = config["capture"], Lanes(config), now or datetime.now()
-    sid = re.sub(r"[^A-Za-z0-9-]", "", str(event.get("session_id") or ""))
-    out = {"decision": "skip", "project": "", "session_id": sid[:8]}
+    sid8 = short_id(str(event.get("session_id") or ""))
+    out = {"decision": "skip", "project": "", "session_id": sid8}
     if os.environ.get(CHILD_ENV):
         return dict(out, reason="distiller run")
     transcript = str(event.get("transcript_path") or "")
     if not transcript or not Path(transcript).is_file():
         return dict(out, reason="no transcript")
-    sid8 = sid[:8]
 
     def read() -> tuple[dict, bool]:
         lines, bounded = read_transcript(transcript, int(cap["max_transcript_bytes"]), _captured_through(lanes, sid8))
@@ -302,15 +299,12 @@ def capture_segment(config: dict, event: dict, now: datetime | None = None) -> d
     if not body.strip():
         return dict(out, reason="nothing extractable")
     today = now.strftime("%Y-%m-%d")
+    # At the daily cap the capture goes to overflow/ (neither indexed nor pending), never dropped.
     full = sum(1 for _ in lanes.capture_dir(project).glob(f"{today}-*.md")) >= int(cap["daily_cap"])
-    # At the daily cap the capture goes to overflow/ (neither indexed nor
-    # pending), never dropped: `write_capture` asks its first argument only
-    # for the directory.
-    target = SimpleNamespace(capture_dir=lanes.overflow_dir) if full else lanes
-    path = write_capture(target, body, title, project, session_id=sid8, captured_by=CAPTURED_BY,
+    path = write_capture(lanes, body, title, project, session_id=sid8, captured_by=CAPTURED_BY,
                          cwd=cwd, branch=parsed["git_branch"], reason=_event_reason(event),
-                         through=parsed["through"], now=now)
-    EventStore(lanes.mainframe_dir / "events.db").emit(
+                         through=parsed["through"], overflow=full, now=now)
+    EventStore(lanes.mainframe_dir / EVENTS_DB).emit(
         "capture.written", project=project, path=str(path), captured_by=CAPTURED_BY,
         **({"overflow": True} if full else {}))
     return dict(out, decision="overflow" if full else "written", path=str(path))

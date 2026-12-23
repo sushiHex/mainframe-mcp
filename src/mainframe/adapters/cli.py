@@ -17,7 +17,8 @@ import httpx
 
 from mainframe.config import load_config
 from mainframe.memory.capture import KINDS
-from mainframe.service.discovery import LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, lock_path, probe, read_discovery
+from mainframe.service.discovery import (LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, auth_headers, base_url, lock_path,
+                                         probe, read_discovery)
 
 DOWN_EXIT = 2
 DOWN_WAIT_SECONDS = 30          # fallback only: service.shutdown_timeout_seconds is the real bound
@@ -36,6 +37,7 @@ START_POLL_SECONDS = 1.0
 LOG_WAIT_SECONDS = 5.0      # a handoff takes moments; anything longer is another holder
 LOG_POLL_SECONDS = 0.25
 SERVE_ARGV = ["-m", "mainframe.adapters.cli", "serve"]   # what the logon task and the detached fallback run
+TASK_ARGUMENTS = " ".join(SERVE_ARGV)
 ONCE_ARGV = SERVE_ARGV + ["--once"]                      # one daemon process, no restarts: what `serve` supervises
 RESTART_DELAYS = (1, 2, 4, 8, 16)   # seconds before each successive restart of a dead daemon; then give up
 STABLE_SECONDS = 60                 # a daemon that served this long had started: its death earns a fresh budget
@@ -55,14 +57,12 @@ class DaemonClient:
         self.config = config
         self._http = http
         self.info = read_discovery(config)
-        self.base_url = f"http://127.0.0.1:{self.info['port']}" if self.info else None
+        self.base_url = base_url(self.info) if self.info else None
 
     @property
     def http(self):
         if self._http is None:
-            import httpx
-            tok = self.config["service"].get("token")
-            self._http = httpx.Client(timeout=600, headers={"Authorization": f"Bearer {tok}"} if tok else {})
+            self._http = httpx.Client(timeout=600, headers=auth_headers(self.config))
         return self._http
 
     def alive(self) -> bool:
@@ -79,9 +79,6 @@ class DaemonClient:
         r = self.http.post(self.base_url + path, json=json)
         r.raise_for_status()
         return r.json()
-
-
-TASK_ARGUMENTS = "-m mainframe.adapters.cli serve"
 
 
 def task_interpreter() -> str:

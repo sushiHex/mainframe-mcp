@@ -7,6 +7,7 @@ so it is safe inside filter strings; `doc_path` never is.
 
 import hashlib
 import os
+from pathlib import Path
 
 
 def canonical(path) -> str:
@@ -19,6 +20,12 @@ def canonical(path) -> str:
 def dir_prefix(path) -> str:
     """What every canonical path under the directory `path` starts with."""
     return canonical(path).rstrip("/") + "/"
+
+
+def in_git_checkout(path) -> bool:
+    """Is `path` in a Git working tree? A linked worktree's `.git` is a file."""
+    resolved = Path(path).resolve()
+    return any((p / ".git").exists() for p in (resolved, *resolved.parents))
 
 
 def doc_id(canonical_path: str) -> str:
