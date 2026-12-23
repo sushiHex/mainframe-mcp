@@ -2,6 +2,7 @@
 projects are opened, only the main thread counts, and only complete records
 are consumed, so an append in progress is read on the next pass."""
 import json
+import os
 import sys
 import tracemalloc
 from pathlib import Path
@@ -161,7 +162,7 @@ def session(directory: Path, name: str, cwd: str):
 
 def test_only_allowlisted_projects_map_to_transcript_dirs(tmp_path):
     projects = tmp_path / "projects"
-    for d, cwd in (("C--repos-alpha", "C:\\repos\\alpha"), ("c--repos-beta", "c:\\repos\\beta"),
+    for d, cwd in (("C--repos-alpha", "C:\\repos\\alpha"), ("C--repos-beta", "C:\\repos\\beta"),
                    ("C--repos-gamma", "C:\\repos\\gamma"), ("C--repos-alpha-tools", "C:\\repos\\alpha-tools")):
         (projects / d).mkdir(parents=True)
         session(projects / d, "s1.jsonl", cwd)
@@ -170,6 +171,16 @@ def test_only_allowlisted_projects_map_to_transcript_dirs(tmp_path):
     dirs = source.transcripts(projects, {"alpha": "C:\\repos\\alpha", "beta": "C:/repos/beta/", "none": "C:/x"})
     assert {k: [p.name for p in v] for k, v in dirs.items()} == \
         {"alpha": ["s1.jsonl"], "beta": ["s1.jsonl"], "none": []}       # an unmatched project is visible
+
+
+def test_a_project_is_matched_by_the_filesystems_own_case_rule(tmp_path):
+    """Claude Code records either case of a Windows drive letter; elsewhere
+    the two spellings are two paths."""
+    d = tmp_path / "projects" / "c--repos-beta"
+    d.mkdir(parents=True)
+    session(d, "s1.jsonl", "c:\\repos\\beta")
+    found = source.transcripts(tmp_path / "projects", {"beta": "C:/repos/beta"})["beta"]
+    assert [p.name for p in found] == (["s1.jsonl"] if os.name == "nt" else [])
 
 
 def test_each_transcript_goes_to_the_project_its_own_cwd_names(tmp_path):
