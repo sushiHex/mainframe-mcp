@@ -811,7 +811,7 @@ def test_build_cell_provenance_pure_fields(tmp_path):
     results = {"mode": "live"}
     repo_root = ev.EVAL_DIR.parent
 
-    prov = ev.build_cell_provenance(config, results, embedder_info, reranker_info,
+    prov = ev.build_cell_provenance(config, embedder_info, reranker_info,
                                     query_set, "manifest.json", repo_root, "eval/evaluate.py")
 
     assert prov["harness"] == "eval/evaluate.py"
@@ -831,7 +831,7 @@ def test_build_cell_provenance_pure_fields(tmp_path):
 def test_build_cell_provenance_defaults_when_nothing_is_available():
     ev = _load("eval_evaluate_details_gap4b", "eval/evaluate.py")
 
-    prov = ev.build_cell_provenance({"embedder": {}}, {}, {}, {}, None, None,
+    prov = ev.build_cell_provenance({"embedder": {}}, {}, {}, None, None,
                                     ev.EVAL_DIR.parent, "eval/evaluate.py")
 
     assert prov["embedder_encoding"] == "legacy"       # no "encoding" key -> legacy contract

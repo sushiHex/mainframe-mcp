@@ -215,8 +215,8 @@ def test_live_evaluation_uses_the_configured_state_directory(cfg, tmp_path, stor
     monkeypatch.setattr(ev, "TEST_QUERIES_PATH", queries)
     monkeypatch.setattr(ev, "load_config", lambda: cfg)
     monkeypatch.setattr(ev, "hf_offline_if_cached", lambda config: False)
-    monkeypatch.setattr(ev, "Embedder", lambda config: fake_embedder)
-    monkeypatch.setattr(ev, "Reranker", lambda config: fake_reranker)
+    monkeypatch.setattr("mainframe.core.embedder.Embedder", lambda config: fake_embedder)
+    monkeypatch.setattr("mainframe.core.reranker.Reranker", lambda config: fake_reranker)
     monkeypatch.setattr(cli.DaemonClient, "alive", lambda self: False)
     monkeypatch.setattr(sys, "argv", ["evaluate.py", "--live"])
     opened = []
