@@ -129,10 +129,11 @@ def test_a_command_that_cannot_start_is_an_os_failure(tmp_path):
 
 CHILD = Path(__file__).with_name("fake_claude_child.py")
 SECRET = "SESSION-TEXT-IN-STDERR"
-# How soon a cancelled call returns. Not 2 s: taskkill alone takes 1.7-3 s on
-# Windows 11 (measured, the process walk), and the call waits for it so that
-# nothing of the tree outlives it.
-PROMPT = 5.0
+# The longest a stopped call may take to return: the runner's own bounds on a
+# kill, since the call waits for it so that nothing of the tree outlives it.
+# taskkill's walk takes 1.7-3 s on an idle Windows 11, more on a loaded one; the
+# children here would sleep for 60.
+PROMPT = runner._KILL + runner._REAP
 
 
 def child(tmp_path, monkeypatch, mode):
@@ -142,7 +143,7 @@ def child(tmp_path, monkeypatch, mode):
     return [sys.executable, str(CHILD)], pids
 
 
-def read_pids(path: Path, count: int, within: float = 10.0) -> list[int]:
+def read_pids(path: Path, count: int, within: float = 30.0) -> list[int]:
     end = time.monotonic() + within
     while True:
         if path.exists():
@@ -186,6 +187,25 @@ def gone(pid: int, within: float = 3.0) -> bool:
     return True
 
 
+def kill_all(pids: Path):
+    for pid in ([int(x) for x in pids.read_text(encoding="utf-8").split()] if pids.exists() else []):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def timed_from_start(monkeypatch, pids: Path, count: int):
+    """The call's timeout runs from when its processes are up: how long they
+    take to start is the machine's load, not the runner's behaviour."""
+    real = runner._serve
+
+    def serve(*args):
+        read_pids(pids, count)
+        return real(*args)
+    monkeypatch.setattr(runner, "_serve", serve)
+
+
 def call_in_thread(**kw):
     box = {}
     t = threading.Thread(target=lambda: box.update(r=runner.claude_call("haiku", **kw)), daemon=True)
@@ -202,9 +222,8 @@ def test_cancel_during_a_call_returns_cancelled_promptly(tmp_path, monkeypatch, 
     t, box = call_in_thread(prompt=prompt, command=command, cancel=cancel, timeout=60)
     (pid,) = read_pids(pids, 1)
     cancel.set()
-    began = time.monotonic()
-    t.join(10)
-    assert not t.is_alive() and time.monotonic() - began < PROMPT
+    t.join(PROMPT)
+    assert not t.is_alive()
     assert box["r"] == {"ok": False, "text": "", "cost_usd": 0.0, "error": "cancelled"}
     assert gone(pid)
 
@@ -216,19 +235,20 @@ def test_cancel_kills_a_grandchild_that_holds_the_pipes(tmp_path, monkeypatch):
     found = read_pids(pids, 2)
     assert all(alive(p) for p in found)
     cancel.set()
-    began = time.monotonic()
-    t.join(10)
-    assert not t.is_alive() and time.monotonic() - began < PROMPT
+    t.join(PROMPT)
+    assert not t.is_alive()
     assert box["r"]["error"] == "cancelled"
     assert all(gone(p) for p in found)
 
 
 def test_a_timeout_kills_the_whole_tree(tmp_path, monkeypatch):
     command, pids = child(tmp_path, monkeypatch, "tree")
-    began = time.monotonic()
-    r = runner.claude_call("haiku", "p", command=command, timeout=2)
-    assert r["error"] == "timeout" and not r["ok"] and time.monotonic() - began < 2 + PROMPT
-    found = read_pids(pids, 2, within=0)
+    timed_from_start(monkeypatch, pids, 2)
+    t, box = call_in_thread(prompt="p", command=command, timeout=0.2)
+    found = read_pids(pids, 2)
+    t.join(PROMPT)
+    assert not t.is_alive()
+    assert box["r"]["error"] == "timeout" and not box["r"]["ok"]
     assert all(gone(p) for p in found)
 
 
@@ -269,7 +289,7 @@ def test_the_call_policy_never_retries_a_real_cancelled_call(tmp_path, monkeypat
 
     def call(model, prompt):
         attempts.append(model)
-        threading.Timer(0.5, cancel.set).start()
+        threading.Thread(target=lambda: (read_pids(pids, 1), cancel.set()), daemon=True).start()
         return runner.claude_call(model, prompt, command=command, cancel=cancel, timeout=60)
 
     with pytest.raises(session.Cancelled):
@@ -320,6 +340,7 @@ def test_output_past_the_cap_kills_the_call(tmp_path, monkeypatch):
 
 def test_a_child_that_cannot_be_killed_is_an_orphan_and_never_retried(tmp_path, monkeypatch):
     command, pids = child(tmp_path, monkeypatch, "sleep")
+    timed_from_start(monkeypatch, pids, 1)
     monkeypatch.setattr(runner, "_kill_tree", lambda proc: None)      # the kill fails
     monkeypatch.setattr(runner, "_REAP", 0.2)
     attempts, lines = [], []
@@ -333,11 +354,7 @@ def test_a_child_that_cannot_be_killed_is_an_orphan_and_never_retried(tmp_path, 
         assert e.value.category == "orphan" and attempts == ["haiku"]
         assert [x["error"] for x in lines] == ["orphan"]
     finally:
-        for pid in read_pids(pids, 1, within=0):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+        kill_all(pids)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows creation flags")
@@ -363,14 +380,6 @@ def test_no_child_opens_a_console_window(monkeypatch):
     assert seen["taskkill"] & subprocess.CREATE_NO_WINDOW
 
 
-def kill_all(pids: Path):
-    for pid in ([int(x) for x in pids.read_text(encoding="utf-8").split()] if pids.exists() else []):
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
-
-
 def test_a_pump_that_cannot_start_never_leaves_the_child_running(tmp_path, monkeypatch):
     """Everything after the child starts is inside one cleanup: a pump
     thread that cannot start still kills and reaps it."""
@@ -381,13 +390,14 @@ def test_a_pump_that_cannot_start_never_leaves_the_child_running(tmp_path, monke
             if self.name == "distill-call":
                 made.append(self)
                 if len(made) == 2:
+                    read_pids(pids, 1)                      # with the child up, not killed before it began
                     raise RuntimeError("can't start new thread")
             super().start()
     command, pids = child(tmp_path, monkeypatch, "sleep")
     monkeypatch.setattr(runner.threading, "Thread", Failing)
     try:
         r = runner.claude_call("haiku", "p", command=command, timeout=60)
-        assert r["error"] == "os" and gone(read_pids(pids, 1)[0])
+        assert r["error"] == "os" and gone(read_pids(pids, 1, within=0)[0])
     finally:
         kill_all(pids)
 
@@ -395,10 +405,11 @@ def test_a_pump_that_cannot_start_never_leaves_the_child_running(tmp_path, monke
 @pytest.mark.skipif(os.name != "nt", reason="the tree is confirmed by parent links on Windows")
 def test_a_descendant_the_root_kill_missed_is_killed_and_confirmed_gone(tmp_path, monkeypatch):
     command, pids = child(tmp_path, monkeypatch, "tree")
+    timed_from_start(monkeypatch, pids, 2)
     monkeypatch.setattr(runner, "_kill_tree", lambda proc: proc.kill())     # the child only
     monkeypatch.setattr(runner, "_REAP", 1.0)
     try:
-        r = runner.claude_call("haiku", "p", command=command, timeout=2)
+        r = runner.claude_call("haiku", "p", command=command, timeout=0.2)
         assert r["error"] == "timeout"
         assert all(gone(p) for p in read_pids(pids, 2, within=0))
     finally:
@@ -408,11 +419,12 @@ def test_a_descendant_the_root_kill_missed_is_killed_and_confirmed_gone(tmp_path
 @pytest.mark.skipif(os.name != "nt", reason="the tree is confirmed by parent links on Windows")
 def test_a_descendant_that_outlives_every_kill_is_an_orphan(tmp_path, monkeypatch):
     command, pids = child(tmp_path, monkeypatch, "tree")
+    timed_from_start(monkeypatch, pids, 2)
     monkeypatch.setattr(runner, "_kill_tree", lambda proc: proc.kill())     # the grandchild survives it
     monkeypatch.setattr(runner, "_kill_pid", lambda pid: None, raising=False)
     monkeypatch.setattr(runner, "_REAP", 0.5)
     try:
-        assert runner.claude_call("haiku", "p", command=command, timeout=2)["error"] == "orphan"
+        assert runner.claude_call("haiku", "p", command=command, timeout=0.2)["error"] == "orphan"
     finally:
         kill_all(pids)
 
