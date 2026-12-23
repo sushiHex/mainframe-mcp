@@ -21,7 +21,7 @@ from mainframe.core.classify import (CAPTURE_LANE, KNOWLEDGE_DIRS, KNOWLEDGE_LAN
                                      _ROOT_LOWER)  # _ROOT_LOWER: one shared source of case-folded root names
 from mainframe.core.hashing import content_hash
 from mainframe.core.indexer import LaneFile
-from mainframe.core.paths import canonical
+from mainframe.core.paths import canonical, folded
 from mainframe.memory.frontmatter import split
 
 logger = logging.getLogger(__name__)
@@ -170,9 +170,13 @@ class Lanes:
 
     def resolve(self, path):
         """Lane membership for ONE path — same rule as the enumerators."""
-        real = Path(os.path.realpath(path))                     # on-disk spelling, symlinks resolved
-        member = self._member(real.as_posix()) if real.is_file() else None
-        return LaneFile(canonical(real), *member) if member else None
+        return self._resolved(os.path.realpath(path))
+
+    def _resolved(self, real: str):
+        """`resolve()` for a path `realpath` has already resolved: its on-disk
+        spelling, no symlink left in it."""
+        member = self._member(Path(real).as_posix()) if os.path.isfile(real) else None
+        return LaneFile(folded(real), *member) if member else None
 
     # ---- knowledge ----
 
@@ -214,11 +218,12 @@ class Lanes:
         Lane and project stay with the ENUMERATION: it knows the on-disk
         spelling of the project name, which the case-folded canonical path no
         longer carries."""
-        c = canonical(path)
+        real = os.path.realpath(path)       # once per file: it is most of a rescan's cost
+        c = folded(real)
         if self._rel_parts(c, root) is None:
             logger.warning("skipping %s: resolves to %s, outside %s", path, c, root)
             return None
-        member = self.resolve(c)
+        member = self._resolved(real)
         if member is None or member.lane != lane:
             logger.warning("skipping %s: %s is not a member of the %s lane", path, c, lane)
             return None

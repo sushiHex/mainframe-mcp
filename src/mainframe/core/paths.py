@@ -12,9 +12,12 @@ from pathlib import Path
 
 def canonical(path) -> str:
     """Absolute, symlink-resolved, case-folded (Windows), forward-slash path."""
-    p = os.path.realpath(str(path))
-    p = os.path.normcase(p)
-    return p.replace("\\", "/")
+    return folded(os.path.realpath(str(path)))
+
+
+def folded(real: str) -> str:
+    """The canonical spelling of a path `realpath` has already resolved."""
+    return os.path.normcase(real).replace("\\", "/")
 
 
 def dir_prefix(path) -> str:

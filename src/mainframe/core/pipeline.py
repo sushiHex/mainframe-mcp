@@ -138,7 +138,10 @@ class IndexPipeline:
             prunable = (dir_prefix(self.lanes.repos_dir / project), self._capture_prefix(project))
         else:
             prunable = ("",)
-        vanished = [p for p in known if p.startswith(prunable) and self.lanes.resolve(p) is None]
+        # What the walk just found resolves; one deleted since is VANISHED in _run_batch.
+        found = {lf.path for lf in lanefiles}
+        vanished = [p for p in known
+                    if p.startswith(prunable) and p not in found and self.lanes.resolve(p) is None]
         # Only a full rescan compares: it is the one run that sees every lane file.
         # An unavailable root is not compared at all: its rows are kept but never examined.
         t_compare = time.monotonic()
