@@ -2,7 +2,9 @@
 import contextlib
 import hashlib
 import json
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -109,3 +111,12 @@ def store(tmp_path, cfg):
     from mainframe.core.store import INDEX_DIRNAME, Store
     return Store(db_path=tmp_path / "mainframe" / INDEX_DIRNAME, embedding_dim=64,
                  **Store.search_kwargs_from_config(cfg))
+
+
+@pytest.fixture
+def projects_dir():
+    """A projects directory under a short root: its subdirectory names spell
+    out the long pytest path of the repos, and Windows caps a path at 260."""
+    root = Path(tempfile.mkdtemp(prefix="cp"))
+    yield root / "p"
+    shutil.rmtree(root, ignore_errors=True)

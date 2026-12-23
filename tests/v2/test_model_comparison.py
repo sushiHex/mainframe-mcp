@@ -1,16 +1,14 @@
 """GPU-free checks for evaluation integrity and experimental model routing."""
 
-import importlib.util
 import json
 import math
 from pathlib import Path
 
 import pytest
 
-SPEC = importlib.util.spec_from_file_location(
-    "compare_models", Path(__file__).resolve().parents[2] / "eval" / "compare_models.py")
-comparison = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(comparison)
+from v2.helpers import load_script
+
+comparison = load_script("compare_models", "eval/compare_models.py")
 
 
 def test_repeated_document_does_not_earn_multiple_relevance_gains():

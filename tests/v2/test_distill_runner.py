@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from mainframe.adapters.cli import process_exited
 from mainframe.distill import CHILD_ENV, runner, session
+from v2.fake_claude_child import SECRET
+from v2.helpers import wait_for
 
 FAKE = r'''
 import json, os, sys
@@ -128,7 +131,6 @@ def test_a_command_that_cannot_start_is_an_os_failure(tmp_path):
 # --- the child as a process tree: cancel, timeout, large I/O ------------------
 
 CHILD = Path(__file__).with_name("fake_claude_child.py")
-SECRET = "SESSION-TEXT-IN-STDERR"
 # The longest a stopped call may take to return: the runner's own bounds on a
 # kill, since the call waits for it so that nothing of the tree outlives it.
 # taskkill's walk takes 1.7-3 s on an idle Windows 11, more on a loaded one; the
@@ -156,35 +158,12 @@ def read_pids(path: Path, count: int, within: float = 30.0) -> list[int]:
 
 
 def alive(pid: int) -> bool:
-    if os.name == "nt":
-        import ctypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.restype = ctypes.c_void_p
-        h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            return bool(k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))) and code.value == 259
-        finally:
-            k32.CloseHandle(ctypes.c_void_p(h))
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return not process_exited(pid)
 
 
 def gone(pid: int, within: float = 3.0) -> bool:
     # An orphan is reaped by init on POSIX a moment after its parent dies.
-    end = time.monotonic() + within
-    while alive(pid):
-        if time.monotonic() > end:
-            return False
-        time.sleep(0.05)
-    return True
+    return wait_for(lambda: not alive(pid), within)
 
 
 def kill_all(pids: Path):

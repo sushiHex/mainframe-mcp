@@ -9,6 +9,8 @@ import pytest
 
 from mainframe.distill import budget as budget_mod
 from mainframe.distill import replay, session, source
+from v2.fakes import Clock
+from v2.helpers import read_jsonl, rec
 
 SID = "0f8e2c1a-1b2c-4d3e-8f40-5a6b7c8d9e01"
 OTHER = "0f8e2c1a-1b2c-4d3e-8f40-5a6b7c8d9e02"
@@ -16,10 +18,6 @@ TEXTS = ["- The watcher debounces for two seconds.\n- password: correct-horse-ba
          "- The index rebuilds when the model path changes.",
          "- Captures are immutable once written.\n- RETIRE: the watcher no longer debounces at all."]
 CWD = "C:/work/alpha"                 # synthetic: a cwd is compared as text, never opened
-
-
-def rec(**fields):
-    return json.dumps(fields, separators=(",", ":"))
 
 
 def summary(i, text):
@@ -61,14 +59,6 @@ class Model:
         return {"ok": True, "text": json.dumps(reply), "cost_usd": 0.01, "error": ""}
 
 
-class Clock:
-    def __init__(self):
-        self.day = date(2026, 12, 17)
-
-    def __call__(self):
-        return self.day
-
-
 def budget(path, limit=100):
     b = budget_mod.Budget(path, limit, clock=Clock())
     b.create()                                          # as the worker does for a new distill directory
@@ -84,7 +74,7 @@ def new(tmp_path, texts=TEXTS, limit=100):
 
 
 def lines(path: Path):
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return read_jsonl(path) if path.exists() else []
 
 
 def until_idle(s, model, b, limit=20):

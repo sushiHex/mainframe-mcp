@@ -12,11 +12,9 @@ import filelock
 import pytest
 
 from mainframe.adapters import cli
-from mainframe.app import Mainframe
 from mainframe.service.daemon import Daemon, write_discovery
-from mainframe.service.events import EventStore
 from v2.conftest import held
-from v2.fakes import fake_models
+from v2.fakes import fake_app
 from v2.helpers import write_md
 
 REAL_PROCESS_EXITED = getattr(cli, "process_exited", None)
@@ -474,7 +472,7 @@ def test_rebuild_is_offline_only_even_when_the_daemon_is_up(cfg, store, tmp_path
     """A rebuild DROPS the table, so it is never routed to a daemon that is
     serving readers. The CLI takes `.daemon.lock` itself; a live daemon holding
     it is the refusal, and no request is sent to the daemon at all."""
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+    app = fake_app(cfg, store, tmp_path)
     http = FakeHTTP(_up(cfg))
     with held(Daemon(cfg, app=app)):
         with pytest.raises(SystemExit) as e:
@@ -486,7 +484,7 @@ def test_rebuild_is_offline_only_even_when_the_daemon_is_up(cfg, store, tmp_path
 
 
 def test_offline_rebuild_refuses_when_locked(cfg, store, tmp_path, capsys):
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+    app = fake_app(cfg, store, tmp_path)
     with held(Daemon(cfg, app=app)):
         with pytest.raises(SystemExit) as e:
             cli.run_offline_rebuild(cfg, app=app)
@@ -831,7 +829,7 @@ def test_down_times_out_when_lock_is_held(cfg, store, monkeypatch, capsys, tmp_p
     30 s: the daemon finishes its in-flight job before releasing the lock, and
     that job can be a rescan of thousands of files. Reported live: `down` gave
     up at 30 s and returned 1 while a correct, bounded shutdown was underway."""
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+    app = fake_app(cfg, store, tmp_path)
     cfg["service"]["shutdown_timeout_seconds"] = 2          # -> the CLI waits 12 s
     holder = Daemon(cfg, app=app)
     assert holder.acquire()

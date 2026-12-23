@@ -4,18 +4,7 @@ import pytest
 from mainframe.core.paths import chunk_key, doc_id
 from mainframe.core.indexer import DocRows
 from mainframe.core.store import Store
-
-
-def _rows(embedder, path, texts, lane="knowledge", source_type="docs", file_hash="fh1", project="proj"):
-    did = doc_id(path)
-    embs = embedder.embed(texts)
-    return DocRows(doc_id=did, doc_path=path, rows=[{
-        "chunk_key": chunk_key(did, i), "doc_id": did, "doc_path": path, "project": project,
-        "lane": lane, "source_type": source_type, "file_hash": file_hash, "content_hash": f"c{i}",
-        "text": t, "heading": "H", "chunk_index": i, "char_start": 0, "char_end": len(t),
-        "token_count": len(t.split()), "vector": e, "authored_at": "2026-01-01T00:00:00",
-        "indexed_at": "2026-01-01T00:00:00",
-    } for i, (t, e) in enumerate(zip(texts, embs))])
+from v2.helpers import _rows
 
 
 def test_upsert_batch_is_one_version(store, fake_embedder):

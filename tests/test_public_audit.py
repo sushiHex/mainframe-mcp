@@ -15,11 +15,12 @@ def _git(repo, *args):
                                     "-c", "commit.gpgsign=false", *args], cwd=repo)
 
 
-def _commit(repo, path, data=b"synthetic fixture\n"):
-    target = repo / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    _git(repo, "add", "--", path)
+def _commit(repo, *paths, data=b"synthetic fixture\n"):
+    for path in paths:
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    _git(repo, "add", "--", *paths)
     _git(repo, "commit", "-qm", "Fixture: add synthetic content")
 
 
@@ -40,14 +41,13 @@ def test_public_text_and_templates_are_allowed(audit_repo):
     assert audit(repo) == []
 
 
-@pytest.mark.parametrize("path", ["research/notes.md", "eval/results.md",
-                                   "eval/test_queries.json", "eval/sessions/run.md",
-                                   "docs/superpowers/plan.md", "config.json",
-                                   ".env", "nested/.env.local", "state/events.db"])
-def test_private_paths_block_publication(audit_repo, path):
+def test_private_paths_block_publication(audit_repo):
     repo, audit = audit_repo
-    _commit(repo, path)
-    assert any(path in finding for finding in audit(repo))
+    paths = ["research/notes.md", "eval/results.md", "eval/test_queries.json", "eval/sessions/run.md",
+             "docs/superpowers/plan.md", "config.json", ".env", "nested/.env.local", "state/events.db"]
+    _commit(repo, *paths)
+    findings = audit(repo)
+    assert [p for p in paths if not any(repr(p) in f for f in findings)] == [], findings
 
 
 def test_deleted_private_file_remains_a_publication_failure(audit_repo):
@@ -60,13 +60,13 @@ def test_deleted_private_file_remains_a_publication_failure(audit_repo):
 
 def test_unreviewed_binary_blocks_publication(audit_repo):
     repo, audit = audit_repo
-    _commit(repo, "docs/sample.bin", b"\x00synthetic binary")
+    _commit(repo, "docs/sample.bin", data=b"\x00synthetic binary")
     assert any("docs/sample.bin" in finding and "binary" in finding for finding in audit(repo))
 
 
 def test_restoring_regular_file_does_not_hide_historical_symlink(audit_repo):
     repo, audit = audit_repo
-    _commit(repo, "link", b"target")
+    _commit(repo, "link", data=b"target")
     oid = _git(repo, "rev-parse", "HEAD:link").decode().strip()
     for mode in ("120000", "100644"):
         _git(repo, "update-index", "--cacheinfo", f"{mode},{oid},link")

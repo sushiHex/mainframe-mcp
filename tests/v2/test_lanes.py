@@ -6,7 +6,7 @@ import pytest
 from mainframe.core.paths import canonical
 from mainframe.memory.frontmatter import render
 from mainframe.memory.lanes import ADHOC_PROJECT, AGENT_DIRS, Lanes, capture_id_of
-from v2.helpers import write_md
+from v2.helpers import link_dir, write_md
 
 
 def _repo(cfg, name):
@@ -178,34 +178,10 @@ def test_linked_project_dirs_are_not_enumerated_twice(cfg):
     real = _repo(cfg, "Real")
     doc = write_md(real / "docs" / "a.md", "# a")
     link = Path(cfg["paths"]["repos_dir"]) / "Link"
-    try:
-        import _winapi
-        _winapi.CreateJunction(str(real), str(link))
-    except (ImportError, AttributeError, OSError):
-        try:
-            os.symlink(real, link, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            pytest.skip("cannot create a directory link here")
+    link_dir(real, link)
     files = L.knowledge_files()
     assert [f.path for f in files] == [canonical(doc)] and files[0].project == "Real"
     assert L.resolve(link / "docs" / "a.md") == files[0]
-
-
-def _link_dir(target: Path, link: Path):
-    """A directory link, by whatever mechanism this machine allows. A Windows
-    junction needs no privilege, which is exactly why it is the realistic
-    containment threat here."""
-    link.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import _winapi
-        _winapi.CreateJunction(str(target), str(link))
-        return
-    except (ImportError, AttributeError, OSError):
-        pass
-    try:
-        os.symlink(target, link, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip("cannot create a directory link here")
 
 
 def test_a_link_out_of_the_project_is_not_enumerated(cfg, tmp_path):
@@ -218,7 +194,7 @@ def test_a_link_out_of_the_project_is_not_enumerated(cfg, tmp_path):
     write_md(outside / "secret.md", "# secret\n")
     r = _repo(cfg, "proj")
     inside = write_md(r / "docs" / "ok.md", "# ok\n")
-    _link_dir(outside, r / "docs" / "linked")
+    link_dir(outside, r / "docs" / "linked")
 
     L = Lanes(cfg)
     assert [f.path for f in L.knowledge_files()] == [canonical(inside)]
@@ -239,7 +215,7 @@ def test_a_link_into_a_non_knowledge_dir_is_not_a_knowledge_file(cfg):
     r = _repo(cfg, "proj")
     write_md(r / "src" / "x.md", "# not knowledge\n")
     write_md(r / "docs" / "real.md", "# knowledge\n")
-    _link_dir(r / "src", r / "docs" / "vendor")
+    link_dir(r / "src", r / "docs" / "vendor")
 
     enumerated = {f.path for f in L.knowledge_files()}
     resolvable = {canonical(p) for p in Path(cfg["paths"]["repos_dir"]).rglob("*")
@@ -254,7 +230,7 @@ def test_a_link_within_the_project_enumerates_the_file_once(cfg):
     the document's identity, and both spellings resolve to it."""
     r = _repo(cfg, "proj")
     note = write_md(r / "research" / "note.md", "# note\n")
-    _link_dir(r / "research", r / "docs" / "linked")
+    link_dir(r / "research", r / "docs" / "linked")
 
     files = Lanes(cfg).knowledge_files()
     assert [f.path for f in files] == [canonical(note)]

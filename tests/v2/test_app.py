@@ -10,12 +10,8 @@ from mainframe.core.pipeline import IndexRunResult
 from mainframe.service.events import EventStore
 from mainframe.service.mutations import MutationQueue, QueueStopped
 from mainframe.service.watcher import Invalidation
-from v2.fakes import fake_models
-from v2.helpers import write_md
-
-
-def _app(cfg, store, tmp_path):
-    return Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+from v2.fakes import fake_app, fake_models
+from v2.helpers import searchable_doc
 
 
 def _attach(app):
@@ -26,8 +22,8 @@ def _attach(app):
 
 def test_search_status_offline(cfg, store, tmp_path, monkeypatch):
     monkeypatch.delitem(sys.modules, "torch", raising=False)
-    app = _app(cfg, store, tmp_path)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     assert app.submit("rescan")["upserted_rows"] == 1
     out = app.search("qwen3 reranker")
     assert out["reranked"] is True and out["results"][0]["file"].endswith("a.md")
@@ -45,7 +41,7 @@ def test_capture_writes_a_file_and_the_ordinary_scan_indexes_it(cfg, store, tmp_
     reaches the index the same way every other file does. The write is the
     durable part; the scan (watcher debounce in production, explicit here) is
     what indexes it."""
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     res = app.capture("## Summary\nqwen3 decided.\n", "decision", project="p", session_id="abcd1234")
     assert res["project"] == "p" and Path(res["file"]).exists()
     assert app.store.count_rows() == 0
@@ -55,7 +51,7 @@ def test_capture_writes_a_file_and_the_ordinary_scan_indexes_it(cfg, store, tmp_
 
 
 def test_submit_inline_on_worker_and_requeue_on_failure(cfg, store, tmp_path, monkeypatch):
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     seen = {}
 
     def nested():
@@ -77,8 +73,8 @@ def test_reload_is_the_deliberate_escape_hatch_for_a_stuck_model(cfg, store, tmp
     force a reload when one escaped that predicate, so the only recovery was a
     daemon restart — the deleted clock-driven `resume` had covered that by
     luck. `maintain("reload")` makes the hatch deliberate."""
-    app = _app(cfg, store, tmp_path)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     app.submit("rescan")
     app.search("qwen3 reranker")
     assert app.models.loaded("embedder") and app.models.loaded("reranker")
@@ -123,8 +119,8 @@ def test_maintain_is_the_one_maintenance_entry_point(cfg, store, tmp_path):
     """the action list and the index->rescan alias used to be written
     three times (app.JOBS, mcp_server.ACTIONS, api.py), and `project` reached
     a filesystem join and a delete predicate unvalidated."""
-    app = _app(cfg, store, tmp_path)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     assert app.maintain("index")["upserted_rows"] == 1        # `index` means "reconcile"
     assert app.maintain("rescan", "p")["files"] == 1
     assert app.maintain("optimize") == {"ok": True}
@@ -139,8 +135,7 @@ def test_search_heals_a_device_failure(cfg, store, tmp_path):
     """The rebuild-on-identity-change dance is gone: `SearchService` holds the
     model REGISTRY, so a model that dies and reloads underneath a search is
     invisible to the caller and needs nothing rebuilt."""
-    from mainframe.core.models import Models
-    from v2.conftest import FakeEmbedder, FakeReranker
+    from v2.conftest import FakeEmbedder
 
     loads, fails = [], {"n": 1}
 
@@ -151,10 +146,9 @@ def test_search_heals_a_device_failure(cfg, store, tmp_path):
                 raise RuntimeError("CUDA error: unknown error")
             return super().embed_query(query)
 
-    models = Models(cfg, embedder_factory=lambda c: loads.append(1) or FlakyEmbedder(dim=64),
-                    reranker_factory=lambda c: FakeReranker(top_k=3))
+    models = fake_models(cfg, embedder_factory=lambda c: loads.append(1) or FlakyEmbedder(dim=64))
     app = Mainframe(cfg, models=models, events=EventStore(tmp_path / "ev.db"), store=store)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    searchable_doc(cfg)
     app.submit("rescan")
     searcher = app.searcher
     assert app.search("qwen3 reranker")["results"][0]["file"].endswith("a.md")
@@ -162,7 +156,7 @@ def test_search_heals_a_device_failure(cfg, store, tmp_path):
 
 
 def test_submit_and_capture_when_queue_is_stopped(cfg, store, tmp_path):
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     app.mutations.stop()
     outcome = {}
 
@@ -181,8 +175,8 @@ def test_submit_and_capture_when_queue_is_stopped(cfg, store, tmp_path):
 
 
 def test_status_docs_avoids_ledger_scan(cfg, store, tmp_path, monkeypatch):
-    app = _app(cfg, store, tmp_path)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     app.submit("rescan")
     assert app.pipeline.doc_count == 1
     assert app.status()["index"]["docs"] == 1
@@ -194,7 +188,7 @@ def test_status_docs_avoids_ledger_scan(cfg, store, tmp_path, monkeypatch):
 
 
 def test_submit_enqueues_exactly_once(cfg, store, tmp_path, monkeypatch):
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     calls = []
     orig_submit = app.mutations.submit
 
@@ -217,7 +211,7 @@ def test_on_retryable_failure_runs_on_both_paths_and_only_when_transient(cfg, st
     reasons too."""
     from mainframe.core.store import IndexStaleError
 
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     undone = []
 
     def _boom(exc):
@@ -244,7 +238,7 @@ def test_on_retryable_failure_runs_on_both_paths_and_only_when_transient(cfg, st
 
 @pytest.mark.parametrize("mode", ["offline", "worker", "wait", "async"])
 def test_a_job_timeout_restores_work_in_every_execution_mode(cfg, store, tmp_path, monkeypatch, mode):
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     if mode != "offline":
         _attach(app)
     undone = []
@@ -272,7 +266,7 @@ def test_a_job_timeout_restores_work_in_every_execution_mode(cfg, store, tmp_pat
 
 
 def test_a_wait_timeout_does_not_abandon_the_jobs_later_recovery(cfg, store, tmp_path, monkeypatch):
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     release = threading.Event()
     undone = []
 
@@ -294,7 +288,7 @@ def test_a_wait_timeout_does_not_abandon_the_jobs_later_recovery(cfg, store, tmp
 
 
 def test_a_future_is_not_finished_until_recovery_finishes(cfg, store, tmp_path, monkeypatch):
-    app = _attach(_app(cfg, store, tmp_path))
+    app = _attach(fake_app(cfg, store, tmp_path))
     run_job, undo_started, finish_undo = threading.Event(), threading.Event(), threading.Event()
 
     def job(_paths):
@@ -322,7 +316,7 @@ def test_a_future_is_not_finished_until_recovery_finishes(cfg, store, tmp_path, 
 
 @pytest.mark.parametrize("mode", ["offline", "worker", "wait", "async"])
 def test_success_is_recorded_once_before_the_result_is_visible(cfg, store, tmp_path, monkeypatch, mode):
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     if mode != "offline":
         _attach(app)
     order = []
@@ -377,25 +371,18 @@ def _settled(result=None, exc=None):
     return fut
 
 
-def _models(cfg, embedder=None, reranker=None, **kw):
-    from mainframe.core.models import Models
-    from v2.conftest import FakeEmbedder, FakeReranker
-    return Models(cfg, embedder_factory=embedder or (lambda c: FakeEmbedder()),
-                  reranker_factory=reranker or (lambda c: FakeReranker()), **kw)
-
-
 def test_readiness_is_bookkeeping_only(cfg, store, tmp_path, monkeypatch):
     """Readiness answers from the registry's metadata, exactly as /healthz does:
     resolving a model is the one thing it must never do, or a health check
     could load one."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     monkeypatch.setattr(type(app.models), "_get", _raises)
     assert app.readiness() == IDLE
 
 
 def test_readiness_follows_live_model_state(cfg, store, tmp_path):
-    app = _app(cfg, store, tmp_path)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     app.submit("rescan")
     assert app.readiness() == {"state": "idle", "reason": "reranker absent; it loads on the first search"}
     app.search("qwen3 reranker")
@@ -419,9 +406,9 @@ def test_warm_up_after_the_initial_rescan_makes_the_app_ready(cfg, store, tmp_pa
             reranks.append(1)
             return super().rerank(*a, **kw)
 
-    app = Mainframe(cfg, models=_models(cfg, reranker=lambda c: CountingReranker()),
+    app = Mainframe(cfg, models=fake_models(cfg, reranker_factory=lambda c: CountingReranker()),
                     events=EventStore(tmp_path / "ev.db"), store=store)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    searchable_doc(cfg)
     app.submit("rescan")
     first = Future()
     thread = app.start_warm_up(first)
@@ -438,7 +425,7 @@ def test_warm_up_after_the_initial_rescan_makes_the_app_ready(cfg, store, tmp_pa
 
 def test_a_failed_initial_rescan_does_not_fail_the_warm_up(cfg, store, tmp_path):
     """The rescan reports and retries its own failure; the warm-up still runs."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     app.start_warm_up(_settled(exc=RuntimeError("transient rescan failure"))).join(10)
     assert app.readiness() == READY
 
@@ -446,7 +433,7 @@ def test_a_failed_initial_rescan_does_not_fail_the_warm_up(cfg, store, tmp_path)
 def test_warm_up_accepts_an_inline_rescan_result(cfg, store, tmp_path):
     """With no queue attached `submit(wait=False)` returns the job's RESULT,
     not a future; the warm-up must not fail on it."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     app.start_warm_up(app.submit("rescan", wait=False)).join(10)
     assert app.readiness() == READY
 
@@ -457,8 +444,8 @@ def test_warm_up_abstains_during_shutdown(cfg, store, tmp_path):
     from mainframe.service.mutations import QueueStopped
 
     loads = []
-    app = Mainframe(cfg, models=_models(cfg, embedder=lambda c: loads.append("e"),
-                                        reranker=lambda c: loads.append("r")),
+    app = Mainframe(cfg, models=fake_models(cfg, embedder_factory=lambda c: loads.append("e"),
+                                            reranker_factory=lambda c: loads.append("r")),
                     events=EventStore(tmp_path / "ev.db"), store=store)
     app.start_warm_up(_settled(exc=QueueStopped("mutation queue is stopping"))).join(10)
     assert loads == [] and app.warm_up is None and app.readiness() == IDLE
@@ -473,7 +460,7 @@ def test_a_failed_load_blocks_readiness_with_guidance(cfg, store, tmp_path):
     def boom(_c):
         raise RuntimeError("cuda gone")
 
-    app = Mainframe(cfg, models=_models(cfg, embedder=boom, clock=lambda: now["t"]),
+    app = Mainframe(cfg, models=fake_models(cfg, embedder_factory=boom, clock=lambda: now["t"]),
                     events=EventStore(tmp_path / "ev.db"), store=store)
     app.start_warm_up(_settled()).join(10)
     rd = app.readiness()
@@ -499,7 +486,7 @@ def test_a_transient_warm_up_failure_does_not_stick(cfg, store, tmp_path):
             raise RuntimeError("transient cuda blip")
         return FakeEmbedder()
 
-    app = Mainframe(cfg, models=_models(cfg, embedder=flaky, clock=lambda: now["t"]),
+    app = Mainframe(cfg, models=fake_models(cfg, embedder_factory=flaky, clock=lambda: now["t"]),
                     events=EventStore(tmp_path / "ev.db"), store=store)
     app.start_warm_up(_settled()).join(10)
     assert app.readiness()["state"] == "blocked"
@@ -512,7 +499,7 @@ def test_a_warm_up_inference_failure_is_reported_not_remembered(cfg, store, tmp_
     """Load failures already live in `Models.state()`. An inference failure in
     the warm-up search is logged and emitted, and readiness then reports from
     live state — the models ARE resident, and a search may well succeed."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
 
     def boom(*_a, **_k):
         raise RuntimeError("inference boom")
@@ -526,7 +513,7 @@ def test_a_warm_up_inference_failure_is_reported_not_remembered(cfg, store, tmp_
 def test_the_warm_up_phase_clears_on_any_exit(cfg, store, tmp_path, monkeypatch):
     """`finally`, not a happy path: a phase that survives its thread would
     report "warming" forever."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
 
     def bail(*_a, **_k):
         raise SystemExit(1)                            # a BaseException; threading swallows it quietly
@@ -539,7 +526,7 @@ def test_readiness_reads_the_warm_up_phase_once(cfg, store, tmp_path, monkeypatc
     """The reviewer's reproduction: two reads of the phase per call, and a
     concurrent reload setting it to None between them, was a TypeError —
     a 500 from /healthz."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     app.models.prewarm()
 
     class Flip:
@@ -562,7 +549,7 @@ def test_a_reload_leaves_the_warm_up_its_own_phase(cfg, store, tmp_path):
     say idle while the warm-up went on loading - and then said warming again."""
     from concurrent.futures import Future
 
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     first = Future()
     thread = app.start_warm_up(first)
     app.maintain("reload")
@@ -575,7 +562,7 @@ def test_a_reload_leaves_the_warm_up_its_own_phase(cfg, store, tmp_path):
 def test_a_model_loading_for_a_search_is_warming_not_idle(cfg, store, tmp_path, monkeypatch):
     """A load in progress will finish by itself, which is what `warming` means:
     the one state worth waiting on."""
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     live = app.models.state()
     live["embedder"] = dict(live["embedder"], state="loading")
     monkeypatch.setattr(app.models, "state", lambda: live)
@@ -583,7 +570,7 @@ def test_a_model_loading_for_a_search_is_warming_not_idle(cfg, store, tmp_path, 
 
 
 def test_index_drift_blocks_readiness(cfg, store, tmp_path):
-    app = _app(cfg, store, tmp_path)
+    app = fake_app(cfg, store, tmp_path)
     app.models.prewarm()
     assert app.readiness() == READY
     app.store.config_drift = {"chunk_size": (256, 128)}

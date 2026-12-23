@@ -15,7 +15,7 @@ import pytest
 
 from mainframe.core.chunker import CHUNKER_REVISION
 from mainframe.core.store import INDEX_DIRNAME, IndexStaleError, Store
-from v2.test_store import _rows
+from v2.helpers import _rows
 
 
 def _marker(store) -> dict:
@@ -139,10 +139,10 @@ def test_a_stale_index_refuses_before_it_embeds_and_is_not_requeued(cfg, tmp_pat
     embedded, and `submit` then requeued the paths to be re-embedded on the
     next tick, forever: `IndexStaleError` is permanent, not transient."""
     from mainframe.app import Mainframe
-    from mainframe.core.models import Models
     from mainframe.service.events import EventStore
     from mainframe.service.watcher import Invalidation
-    from v2.conftest import FakeEmbedder, FakeReranker
+    from v2.conftest import FakeEmbedder
+    from v2.fakes import fake_models
     from v2.helpers import write_md
 
     db = tmp_path / "mainframe" / INDEX_DIRNAME
@@ -158,8 +158,7 @@ def test_a_stale_index_refuses_before_it_embeds_and_is_not_requeued(cfg, tmp_pat
             embeds.append(len(texts))
             return super().embed(texts)
 
-    models = Models(cfg, embedder_factory=lambda c: CountingEmbedder(dim=64),
-                    reranker_factory=lambda c: FakeReranker(top_k=3))
+    models = fake_models(cfg, embedder_factory=lambda c: CountingEmbedder(dim=64))
     app = Mainframe(cfg, models=models, events=EventStore(tmp_path / "ev.db"))
     invalidation = Invalidation()
     p = str(write_md(tmp_path / "repos" / "p" / "docs" / "b.md", "# T\n\nbeta text.\n"))
