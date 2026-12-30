@@ -159,7 +159,7 @@ class Embedder:
         except torch.cuda.OutOfMemoryError:
             # A transient VRAM spike (other GPU processes) shouldn't crash the
             # whole ingest — free the cache and retry one chunk at a time.
-            torch.cuda.empty_cache()
+            empty_cuda_cache()
             if bs > 1:
                 logger.warning(f"CUDA OOM at batch_size={bs}; retrying at batch_size=1")
                 return self._embed_at(texts, 1)

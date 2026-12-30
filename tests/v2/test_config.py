@@ -245,6 +245,14 @@ def test_a_removed_memory_key_still_starts_and_warns_once(tmp_path, caplog, fres
         and any("memory.char_budget" in w for w in warned)
 
 
+def test_a_removed_key_beside_live_ones_is_ignored(tmp_path, fresh_deprecation_warnings):
+    """A copy of an old preset or of the old defaults carries `search.rerank_top_k`."""
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"search": {"rerank_top_k": 5, "candidate_pool": 30}}), encoding="utf-8")
+    search = load_config(old)["search"]
+    assert search["candidate_pool"] == 30 and "rerank_top_k" not in search
+
+
 @pytest.mark.parametrize("key", ["threshold", "settle_minutes", "check_interval_minutes",
                                  "vram_footprint_gb", "vram_margin_gb", "char_budget"])
 def test_every_removed_memory_key_is_accepted(tmp_path, fresh_deprecation_warnings, key):

@@ -25,9 +25,6 @@
     "overlap_ratio": 0.25,
     "drop_headings": []
   },
-  "search": {
-    "rerank_top_k": 5
-  },
   "tiers": {
     "library": 0.9,
     "project": 0.93,

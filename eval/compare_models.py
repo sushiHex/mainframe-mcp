@@ -191,7 +191,6 @@ def experimental_factories(native_embedder: bool, bf16_reranker: bool, *, query_
             self.model_name = cfg["model"]
             self.enabled = True
             self.heading_inject = cfg.get("heading_inject", False)
-            self.default_top_k = config["search"]["rerank_top_k"]
             self._backend = "cross-encoder"
             self.model = CrossEncoder(
                 self.model_name, device="cuda", max_length=2048, trust_remote_code=False,
@@ -360,7 +359,7 @@ def run(args):
                                       "seconds": time.perf_counter() - start}), flush=True)
             if not store.optimize():
                 raise RuntimeError("index optimization failed")
-            marker.write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+            write_json(marker, identity)
         report["index_s"] = time.perf_counter() - start
         report['index_timing'] = elapsed_timing(before)
         report["index_reused"] = existing

@@ -61,7 +61,7 @@ DEFAULTS = {
                 # that are lexically dense but carry no knowledge), not a
                 # quality knob. Empty (default) = identical to today.
                 "drop_headings": []},
-    "search": {"candidate_pool": 20, "rerank_top_k": 3, "recency_weight": 0.0,
+    "search": {"candidate_pool": 20, "recency_weight": 0.0,
                "recency_halflife_days": 90},
     "tiers": {"library": 0.90, "project": 0.93, "docs": 0.95, "research": 0.97, "decision": 0.97, "note": 0.97,
               "session": 1.05},
@@ -81,13 +81,15 @@ DISTILL_MODES = ("off", "shadow")
 # trailing dot (Windows drops a trailing one, so `alpha.` would be `alpha`).
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
 
-# Keys whose reader is gone (the consolidation `memory.*` block, #82) but which
-# a live config may still set: accepted, ignored, and named once in the log.
-# Delete the set one release after it ships; the keys then refuse like any
-# other unknown one. `memory.consolidate_threshold` is deliberately absent.
+# Keys whose reader is gone (the consolidation `memory.*` block, #82, and a
+# `rerank_top_k` that every search overrode) but which a live config may still
+# set: accepted, ignored, and named once in the log. Delete the set one release
+# after it ships; the keys then refuse like any other unknown one.
+# `memory.consolidate_threshold` is deliberately absent.
 DEPRECATED_KEYS = frozenset({
     "memory.threshold", "memory.settle_minutes", "memory.check_interval_minutes",
     "memory.vram_footprint_gb", "memory.vram_margin_gb", "memory.char_budget",
+    "search.rerank_top_k",
 })
 _WARNED_DEPRECATED: set[str] = set()
 

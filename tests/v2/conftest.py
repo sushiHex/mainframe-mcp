@@ -68,15 +68,13 @@ class FakeEmbedder:
 class FakeReranker:
     """Order-preserving: returns the first top_k candidates with descending scores."""
 
-    def __init__(self, top_k: int = 3):
-        self.default_top_k = top_k
+    def __init__(self):
         self.enabled = True
         self.heading_inject = False
         self.model_name = "fake"
 
-    def rerank(self, query, documents, top_k=None, headings=None):
-        k = top_k or self.default_top_k
-        return [(i, round(1.0 - i * 0.01, 4)) for i in range(min(k, len(documents)))]
+    def rerank(self, query, documents, top_k, headings=None):
+        return [(i, round(1.0 - i * 0.01, 4)) for i in range(min(top_k, len(documents)))]
 
     @property
     def info(self):
@@ -90,7 +88,7 @@ def fake_embedder():
 
 @pytest.fixture
 def fake_reranker():
-    return FakeReranker(top_k=3)
+    return FakeReranker()
 
 
 @pytest.fixture

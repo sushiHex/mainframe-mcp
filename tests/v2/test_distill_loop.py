@@ -275,7 +275,7 @@ def test_a_statement_differing_only_in_an_operator_is_not_a_duplicate():
     '{"retire": [{"id": "A001", "because": "debounces file events", "weight": NaN}]}',
     '{"retire": [{"id": "A001", "because": "debounces file events", "weight": Infinity}]}',
     "[" * 100000 + "]" * 100000,
-])
+], ids=["nan", "infinity", "too deep"])
 def test_a_reply_that_is_not_strict_json_fails_the_round_like_any_bad_reply(reply):
     state, *_ = run(loop.new_state(), {"add": [WATCHER]})
     with pytest.raises(loop.BadReply):
