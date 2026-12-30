@@ -111,9 +111,10 @@ def test_a_modified_directory_asks_for_nothing(tmp_path):
     handler.on_any_event(_ev(str(tmp_path / "docs"), is_dir=True, kind="modified"))
     handler.on_any_event(_ev(str(tmp_path), is_dir=True, kind="modified"))       # inotify: a root's child changed
     assert d.full is False and d.take_paths() == ()
-    for kind in ("created", "moved", "deleted"):
-        handler.on_any_event(_ev(str(tmp_path / "docs"), is_dir=True, kind=kind))
-        assert d.drain() == ("directory_event",)
+    handler.on_any_event(_ev(str(tmp_path / "docs"), is_dir=True, kind="created"))
+    assert d.drain() == ("directory_event",)
+    handler.on_any_event(_ev(str(tmp_path / "x"), dest=str(tmp_path / "docs"), is_dir=True, kind="moved"))
+    assert d.drain() == ("directory_event",)
 
 
 def test_reading_a_document_does_not_queue_it(tmp_path):
@@ -127,14 +128,20 @@ def test_reading_a_document_does_not_queue_it(tmp_path):
     assert d.take_paths() == (str(tmp_path / "a.md"),)
 
 
-def test_a_directory_that_left_the_tree_is_recorded(tmp_path):
-    """Windows reports a directory moved away or recycled as ONE deleted file,
-    with no event for anything in it."""
-    d, handler = _watch(tmp_path, is_relevant_dir=lambda p: "docs" in p)
-    handler.on_any_event(_ev(str(tmp_path / "docs" / "old"), kind="deleted"))
-    handler.on_any_event(_ev(str(tmp_path / "build" / "old"), kind="deleted"))   # not a directory that matters
-    handler.on_any_event(_ev(str(tmp_path / "docs" / "x.png"), kind="created"))
-    assert d.take_paths() == (str(tmp_path / "docs" / "old"),) and d.full is False
+@pytest.mark.parametrize("is_dir", [False, True], ids=["windows", "inotify"])
+def test_a_directory_that_left_the_tree_is_recorded(tmp_path, is_dir):
+    """A directory moved away or recycled is ONE event, with none for anything
+    in it, and Windows reports it as a deleted FILE. What matters is not its
+    name but whether the index holds documents below it."""
+    held = str(tmp_path / "packages")
+    d, handler = _watch(tmp_path, is_relevant_dir=lambda p: False, holds_documents=lambda p: p == held)
+    handler.on_any_event(_ev(held, kind="deleted", is_dir=is_dir))
+    assert d.take_paths() == (held,)
+    handler.on_any_event(_ev(held, dest=str(tmp_path / "renamed"), kind="moved", is_dir=is_dir))
+    assert d.take_paths() == (held,)
+    handler.on_any_event(_ev(str(tmp_path / "build"), kind="deleted", is_dir=is_dir))
+    handler.on_any_event(_ev(held, kind="modified", is_dir=is_dir))
+    assert d.take_paths() == () and d.full is False
 
 
 def test_roots_may_be_a_callable_and_are_re_evaluated(tmp_path):

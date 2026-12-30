@@ -121,7 +121,7 @@ class Watcher:
     reflects the last evaluation."""
 
     def __init__(self, roots, invalidation: Invalidation, is_relevant, observer_factory=None,
-                 is_relevant_dir=None):
+                 is_relevant_dir=None, holds_documents=None):
         self._roots_source = roots
         self.roots = []
         self._root_strs: set = set()
@@ -129,6 +129,7 @@ class Watcher:
         self.invalidation = invalidation
         self.is_relevant = is_relevant
         self.is_relevant_dir = is_relevant_dir or (lambda _p: True)
+        self.holds_documents = holds_documents or (lambda _p: False)
         self._factory = observer_factory or _default_observer_factory
         self._observer = None
 
@@ -146,17 +147,21 @@ class Watcher:
             if src in self._root_strs or (dest and dest in self._root_strs):
                 self.invalidation.reconcile("root_event")   # a deletion/move (FILE_ACTION_REMOVED_SELF)
                 return
+            if kind in ("deleted", "moved") and self.holds_documents(src):
+                # A directory that left its place is ONE event, with none for what
+                # was in it, and Windows calls it a deleted FILE. Its name says
+                # nothing (`packages`, above `packages/x/docs`); the index does.
+                self.invalidation.touch(src)
             if is_directory:
                 # Reconcile by enumeration, but ONLY for a directory that could
                 # hold lane files: every directory event under ~/repos used to
                 # flag this, so an out-of-scope repo's .git/node_modules churn
                 # drove a full rescan every tick.
-                if self.is_relevant_dir(src) or (dest and self.is_relevant_dir(dest)):
+                if kind != "deleted" and self.is_relevant_dir(dest or src):
                     self.invalidation.reconcile("directory_event")
                 return
             for p in (src, dest):
-                # Windows reports a directory that left the tree as a deleted FILE.
-                if p and (self.is_relevant(p) or (kind == "deleted" and self.is_relevant_dir(p))):
+                if p and self.is_relevant(p):
                     self.invalidation.touch(p)
         except Exception as e:
             logger.warning("watcher event failed (%s); scheduling a rescan", e)

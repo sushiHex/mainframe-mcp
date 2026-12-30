@@ -86,11 +86,82 @@ def test_events_from_a_root_that_is_gone_delete_nothing_but_captures(cfg, store,
     assert set(store.ledger()) == {canonical(doc)}
 
 
+def test_a_document_that_is_back_is_not_deleted(cfg, store, tmp_path, monkeypatch):
+    """A drive that drops out and returns between noticing the absence and
+    writing: the root is there again when asked, and so is the document."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    doc = write_md(docs / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    away = tmp_path / "away"
+    run = pipe._run
+
+    def returns_first(*a, **kw):
+        shutil.move(str(away), str(docs))
+        return run(*a, **kw)
+
+    monkeypatch.setattr(pipe, "_run", returns_first)
+    for path in (doc, docs):                    # the file's event, or its directory's
+        shutil.move(str(docs), str(away))
+        assert pipe.index([str(path)]).deleted_docs == 0
+    assert set(store.ledger()) == {canonical(doc)}
+
+
+def test_an_empty_directory_in_the_place_of_a_full_one_keeps_nothing(cfg, store, tmp_path):
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    write_md(docs / "old" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    shutil.move(str(docs / "old"), str(tmp_path / "elsewhere"))
+    (docs / "old").mkdir()
+    assert pipe.index([str(docs / "old")]).deleted_docs == 1 and store.ledger() == {}
+
+
+def test_the_pipeline_knows_the_directories_above_its_documents(cfg, store, tmp_path):
+    """From the spelling alone: the directory in question is already gone."""
+    project = Path(cfg["paths"]["repos_dir"]) / "p"
+    first = write_md(project / "packages" / "x" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    assert not pipe.holds_documents(str(project))
+    pipe.index([str(first)])
+    assert pipe.holds_documents(str(project / "packages")) and pipe.holds_documents(str(first.parent))
+    assert not pipe.holds_documents(str(project / "src")) and not pipe.holds_documents(str(first))
+    again = _pipe(cfg, store, tmp_path)         # a restart reads them from the ledger
+    again.index([])
+    assert again.holds_documents(str(project / "packages"))
+
+
+def test_a_reason_that_optimize_does_not_clear_is_not_retried_by_every_change(cfg, store, tmp_path, monkeypatch):
+    """The change and the clock share one cooldown, and a failed attempt counts."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    pipe = _pipe(cfg, store, tmp_path)
+    attempts = []
+    monkeypatch.setattr(store, "optimize", lambda: attempts.append(1) and False)
+    for i in range(4):
+        pipe.index([str(write_md(docs / f"{i}.md", f"# {i}\n\ntext {i}.\n"))])
+        pipe.optimize_if_due()
+    assert len(attempts) == 1 and pipe.events.count("optimize.failed") == 1
+    cfg["index"]["optimize_cooldown_seconds"] = 0
+    pipe.optimize_if_due()
+    assert len(attempts) == 2
+    cfg["index"]["optimize_cooldown_seconds"] = 900
+    pipe.optimize()                             # asked for by hand: never paced
+    assert len(attempts) == 3
+
+
+def test_a_rebuild_builds_its_indexes_whatever_the_cooldown_says(cfg, store, tmp_path):
+    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    pipe.rebuild()
+    assert {tuple(i["columns"]) for i in store.index_health()["indexes"]} == {("text",), ("chunk_key",)}
+
+
 def test_a_small_change_does_not_rewrite_the_table(cfg, store, tmp_path):
     """An optimize costs the size of the table, not of the change. The first
     run builds the indexes; after it, one is due once per `optimize_fragments`
     changes, and what is not in the keyword index yet is still found."""
-    cfg["index"]["optimize_fragments"] = 4
+    cfg["index"].update(optimize_fragments=4, optimize_cooldown_seconds=0)
     docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
     write_md(docs / "first.md", "# first\n\nalpha text.\n")
     pipe = _pipe(cfg, store, tmp_path)

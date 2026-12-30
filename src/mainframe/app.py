@@ -238,7 +238,7 @@ class Mainframe:
         if kind == "rescan":
             return lambda project=None: self.pipeline.rescan(project).as_dict()
         if kind == "optimize":
-            return lambda: {"ok": self.pipeline.optimize()}
+            return lambda if_due=False: {"ok": self.pipeline.optimize_if_due() if if_due else self.pipeline.optimize()}
         if kind == "reload":
             def _reload():
                 """THE deliberate escape hatch. `Models.invoke` heals a device

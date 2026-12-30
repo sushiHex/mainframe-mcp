@@ -10,13 +10,19 @@ CREATE and a DELETE both land in the dirty set.
 Marked `slow` so it can be deselected (`-m "not slow"`); it stays in the
 default run and is bounded by a 3 s deadline.
 """
+import shutil
 import time
 from pathlib import Path
 
 import pytest
 
+from mainframe.core.paths import canonical
+from mainframe.core.pipeline import IndexPipeline
+from mainframe.memory.lanes import Lanes
+from mainframe.service.events import EventStore
 from mainframe.service.watcher import Invalidation, Watcher
-from v2.helpers import wait_for
+from v2.fakes import fake_models
+from v2.helpers import wait_for, write_md
 
 DEADLINE_SECONDS = 3.0
 
@@ -71,6 +77,33 @@ def test_reading_and_listing_the_tree_asks_for_no_work(tmp_path):
         assert _peek(seen) == [] and seen.full is False
     finally:
         w.stop()
+
+
+@pytest.mark.slow
+def test_a_moved_ancestor_takes_its_documents_out_of_the_index(cfg, store, tmp_path):
+    """From the filesystem to the ledger, with the daemon's own predicates. The
+    directory that leaves is not a knowledge directory, only the parent of one,
+    and its single event names nothing else."""
+    project = Path(cfg["paths"]["repos_dir"]) / "p"
+    write_md(project / "packages" / "x" / "docs" / "a.md", "# a\n\nalpha.\n")
+    kept = write_md(project / "docs" / "b.md", "# b\n\nbeta.\n")
+    lanes = Lanes(cfg)
+    pipe = IndexPipeline(lanes, store, fake_models(cfg), cfg, EventStore(tmp_path / "e.db"))
+    assert pipe.rescan().upserted_rows == 2
+    seen = Invalidation()
+    w = Watcher(lanes.watch_roots, seen, is_relevant=lanes.could_belong, is_relevant_dir=lanes.dir_matters,
+                holds_documents=pipe.holds_documents)
+    try:
+        w.start()
+    except Exception as e:
+        pytest.skip(f"cannot start a real observer: {e}")
+    try:
+        shutil.move(str(project / "packages"), str(tmp_path / "elsewhere"))
+        assert wait_for(lambda: _peek(seen), DEADLINE_SECONDS), "the move never reached the invalidation"
+    finally:
+        w.stop()
+    pipe.index(seen.take_paths())
+    assert set(store.ledger()) == {canonical(kept)}
 
 
 def _peek(dirty: Invalidation) -> list:

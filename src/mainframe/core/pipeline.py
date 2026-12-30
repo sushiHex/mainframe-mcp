@@ -15,7 +15,7 @@ from pathlib import Path
 from mainframe.core.chunker import CHUNKER_REVISION
 from mainframe.core.classify import declared_kind_of
 from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, chunk_document, prepare_document
-from mainframe.core.paths import canonical, dir_prefix, doc_id
+from mainframe.core.paths import canonical, dir_prefix, doc_id, folded
 from mainframe.core.store import optimize_due
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,13 @@ def _chunks(seq, n):
         yield seq[i:i + n]
 
 
+def _directories(path: str):
+    """Every directory above a canonical path."""
+    while (cut := path.rfind("/")) > 0:
+        path = path[:cut]
+        yield path
+
+
 class IndexPipeline:
     def __init__(self, lanes, store, models, config: dict, events):
         self.lanes, self.store, self.models, self.config, self.events = lanes, store, models, config, events
@@ -72,6 +79,8 @@ class IndexPipeline:
         self._contextualizer = None
         self._ledger: dict | None = None   # {doc_path: file_hash}; see _ledger_view()
         self.ledger_degraded = False       # True while the scan is failing: nothing may be pruned
+        self._holding: set = set()         # every directory above a ledger entry; see holds_documents()
+        self._last_optimize = float("-inf")
 
     def _ctx(self):
         if not self.config.get("contextual", {}).get("enabled"):
@@ -101,26 +110,34 @@ class IndexPipeline:
                 self.ledger_degraded = True
                 return {}
             self.ledger_degraded = False
+            self._holding.update(d for p in self._ledger for d in _directories(p))
         return self._ledger
 
     # ---- public ----
 
+    def holds_documents(self, path) -> bool:
+        """Does the index hold documents below this directory? The watcher asks
+        about one that is already gone, from its own thread, so this reads the
+        spelling and a set that only grows: a directory that has emptied since
+        costs one job that finds nothing."""
+        return folded(str(path)) in self._holding
+
     def index(self, paths) -> IndexRunResult:
         ledger = self._ledger_view()
-        todo, deleted = [], []
+        todo, gone = [], []
         for c in dict.fromkeys(canonical(p) for p in paths):      # canonical FIRST, then de-dup
-            if not Path(c).exists():
-                if c in ledger:
-                    deleted.append(c)
-                else:
-                    # A directory moved or recycled as a whole is ONE event, and Windows
-                    # cannot say it was a directory: everything below the path is gone.
-                    deleted += [p for p in ledger if p.startswith(c + "/")]
-                self.empty_paths.discard(c)
-                continue
             lf = self.lanes.resolve(c)
             if lf is not None:
                 todo.append(lf)
+            elif not Path(c).is_file():
+                gone.append(c)
+        self.empty_paths.difference_update(gone)
+        deleted = [c for c in gone if c in ledger]
+        # A directory moved or recycled as a whole is ONE event, so its path
+        # stands for everything the ledger holds below it.
+        below = tuple(c + "/" for c in gone if c in self._holding)
+        if below:
+            deleted += [p for p in ledger if p.startswith(below)]
         return self._run(todo, deleted, "index")
 
     def rescan(self, project: str | None = None) -> IndexRunResult:
@@ -220,14 +237,27 @@ class IndexPipeline:
         self._ledger = {}                  # the table is gone: the cache is authoritative again
         self.ledger_degraded = False
         self.empty_paths.clear()
+        self._last_optimize = float("-inf")     # the indexes went with the table
         rep = self.rescan()
         self.last_run["kind"] = "rebuild"
         self.events.emit("index.rebuild", **rep.as_dict())
         return rep
 
+    def optimize_if_due(self) -> bool:
+        """Optimize if the index needs it (`store.optimize_due`) and the last
+        attempt is a cooldown old. Asked after every change and by the daemon's
+        clock: the ONE place that paces it, because an attempt that fails, or
+        does not clear its reason, leaves the reason standing."""
+        cooldown = float(self.config["index"].get("optimize_cooldown_seconds", 900))
+        if (time.monotonic() - self._last_optimize < cooldown
+                or not optimize_due(self.store.index_health(), self.config)):
+            return True
+        return self.optimize()
+
     def optimize(self) -> bool:
         """Repair the indexes, compact, and report it. Emits index.missing when
         the chunk_key index still isn't there."""
+        self._last_optimize = time.monotonic()
         ok = self.store.optimize()
         health = self.store.index_health()
         self.events.emit("optimize.done" if ok else "optimize.failed", **health)
@@ -244,7 +274,7 @@ class IndexPipeline:
         deletions. Prepare-time vanished files can add at most one deletion per
         prepared path, so one merge can contain up to 2 × batch_cap deletions.
         Optimize once at the end if the changes made one due
-        (`store.optimize_due`). A mid-run upsert_batch exception
+        (`optimize_if_due`). A mid-run upsert_batch exception
         leaves earlier batches already committed; the in-memory ledger was
         updated only for the batches that
         actually landed, so the next call picks up where it left off — the
@@ -266,8 +296,8 @@ class IndexPipeline:
         for chunk, dels in zip_longest(_chunks(todo, self.batch_cap), _chunks(deleted, self.batch_cap), fillvalue=[]):
             self._run_batch(chunk, dels, ledger, rep, force)
             rep.batches += 1
-        if rep.changed and optimize_due(self.store.index_health(), self.config):
-            self.optimize()
+        if rep.changed:
+            self.optimize_if_due()
         rep.seconds = time.monotonic() - t0
         self.last_run = {"kind": kind, "at": started_at.isoformat(timespec="seconds"), **rep.as_dict()}
         if not self.ledger_degraded:
@@ -275,8 +305,8 @@ class IndexPipeline:
         return rep
 
     def _prunable(self, paths: list) -> list:
-        """The documents that may be deleted because they are not there: asked
-        once, before every write, whoever noticed the absence.
+        """Which of these absent documents may be deleted: asked once, before
+        every write, whoever noticed the absence.
 
         None against a ledger that could not be read ("absent" is then
         indistinguishable from "unreadable"). Only captures while `repos_dir`
@@ -328,7 +358,10 @@ class IndexPipeline:
                 if lf.path in ledger:
                     rep.emptied += 1
                     docs.append(out)
-        gone = sorted(set(deleted_paths))
+        # Looked at again now: the absence was noticed earlier, and a drive that
+        # dropped out may be back. The root is asked about AFTER its files, so an
+        # outage that starts in between is seen too.
+        gone = sorted(p for p in set(deleted_paths) if self.lanes.resolve(p) is None)
         deleted_paths = self._prunable(gone)
         rep.prune_skipped |= len(deleted_paths) < len(gone)
         deleted_ids = [doc_id(p) for p in deleted_paths]
@@ -341,6 +374,7 @@ class IndexPipeline:
             for d in docs:
                 if d.rows:
                     ledger[d.doc_path] = d.rows[0]["file_hash"]
+                    self._holding.update(_directories(d.doc_path))
                 else:
                     ledger.pop(d.doc_path, None)
             for p in deleted_paths:

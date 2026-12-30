@@ -73,19 +73,11 @@ class LiveWatcher:
         self.restarts += 1
 
 
-def _health(**kw):
-    """`Store.index_health()` of a table that needs nothing."""
-    return {"fragments": 1, "versions": 1, "expired_versions": 0, "rows": 5,
-            "indexes": [{"columns": ["text"]}, {"columns": ["chunk_key"]}],
-            "keyword_search": {"ok": True, "error": None}, **kw}
-
-
-def _scheduler(c, app, clk, wall, watcher=None, queue=None, health=_health):
+def _scheduler(c, app, clk, wall, watcher=None, queue=None):
     """A Scheduler on fake clocks: `clk`/`wall` are one-key dicts the test
     advances by hand, so an hour of hibernate is a line of arithmetic."""
     return Scheduler(app, Invalidation(clock=lambda: clk["t"]), watcher or LiveWatcher(),
-                     queue or IdleQueue(), c, clock=lambda: clk["t"], wall=lambda: wall["t"],
-                     health=health)
+                     queue or IdleQueue(), c, clock=lambda: clk["t"], wall=lambda: wall["t"])
 
 
 def _cfg(cfg):
@@ -97,7 +89,7 @@ def _cfg(cfg):
 
 def _snap(**kw):
     base = dict(now_mono=1000.0, dirty_len=0, quiet_for=float("inf"), last_rescan_mono=1000.0,
-                full=False, optimize_due=False, queue_depth=0, watcher_alive=True,
+                full=False, last_optimize_mono=1000.0, queue_depth=0, watcher_alive=True,
                 last_repair_mono=float("-inf"), repair_failures=0)
     base.update(kw)
     return Snapshot(**base)
@@ -120,13 +112,14 @@ def test_decide_truth_table(cfg):
     assert _acts(_snap(dirty_len=3, quiet_for=4), c) == []                  # inside the debounce
     assert _acts(_snap(dirty_len=3, quiet_for=10), c) == ["index"]
     assert _acts(_snap(dirty_len=200, quiet_for=0), c) == ["index"]         # batch_cap short-circuits it
-    assert _acts(_snap(now_mono=1000 + 6 * 3600), c) == ["rescan"]          # periodic
+    assert _acts(_snap(now_mono=22600.0, last_optimize_mono=22600.0), c) == ["rescan"]      # periodic: 6 h
     assert _acts(_snap(full=True), c) == ["rescan"]
     assert _acts(_snap(watcher_alive=False), c) == ["repair"]
-    assert _acts(_snap(optimize_due=True), c) == ["optimize"]
+    assert _acts(_snap(last_optimize_mono=101.0), c) == []                  # inside the cooldown
+    assert _acts(_snap(last_optimize_mono=100.0), c) == ["optimize"]
     # a rescan re-enumerates the lanes, so it SUBSUMES the pending paths: no
     # tick submits an index job and then a rescan that redoes the same work
-    assert _acts(_snap(dirty_len=5, quiet_for=99, full=True, optimize_due=True), c) == ["rescan", "optimize"]
+    assert _acts(_snap(dirty_len=5, quiet_for=99, full=True, last_optimize_mono=0.0), c) == ["rescan", "optimize"]
 
 
 def test_the_queue_gates_writer_work_but_not_watcher_repair(cfg):
@@ -135,7 +128,7 @@ def test_the_queue_gates_writer_work_but_not_watcher_repair(cfg):
     watcher dead for its whole duration — the reconcile it asks for is recorded,
     not submitted."""
     c = _cfg(cfg)
-    assert _acts(_snap(dirty_len=1, quiet_for=99, full=True, optimize_due=True, queue_depth=1), c) == []
+    assert _acts(_snap(dirty_len=1, quiet_for=99, full=True, last_optimize_mono=0.0, queue_depth=1), c) == []
     assert _acts(_snap(watcher_alive=False, queue_depth=1), c) == ["repair"]
 
 
@@ -284,36 +277,21 @@ def test_repair_backs_off_per_consecutive_failure(cfg):
     assert _acts(_snap(watcher_alive=False, last_repair_mono=990.0, full=True), c) == ["rescan"]
 
 
-def test_the_index_is_examined_once_per_cooldown_and_only_when_idle(cfg):
-    """Looking opens every version's manifest; it was done every 5 s tick, for
-    an answer that time alone rarely changes. A busy writer postpones the look
-    rather than spending it: a due optimize would only be dropped by `decide`."""
+def test_the_writer_is_asked_to_optimize_once_per_cooldown_and_only_when_idle(cfg):
+    """Whether one is due is the writer's to judge: looking opens every
+    version's manifest, and it was done every 5 s tick. A busy writer postpones
+    the question rather than losing it."""
     c = _cfg(cfg)
-    clk, wall, looks = {"t": 1000.0}, {"t": 1_000_000.0}, []
-
-    def health():
-        looks.append(clk["t"])
-        return _health()
-
-    queue = IdleQueue()
+    clk, wall, app, queue = {"t": 1000.0}, {"t": 1_000_000.0}, RecordingApp(), IdleQueue()
     queue.depth = 1
-    s = _scheduler(c, RecordingApp(), clk, wall, queue=queue, health=health)
-    _run_ticks(s, clk, wall, 3)
-    assert looks == []
+    s = _scheduler(c, app, clk, wall, queue=queue)
+    _run_ticks(s, clk, wall, 200)             # 1000 s of a busy writer
+    assert app.calls == []
     queue.depth = 0
-    _run_ticks(s, clk, wall, 400)             # 2000 s: at once, after 900 s, after 1800 s
-    assert len(looks) == 3 and [b - a for a, b in zip(looks, looks[1:])] == [900.0, 900.0]
-
-
-def test_a_reason_that_optimize_does_not_clear_is_retried_once_per_cooldown(cfg):
-    c = _cfg(cfg)
-    clk, wall = {"t": 1000.0}, {"t": 1_000_000.0}
-    app = RecordingApp()
-    s = _scheduler(c, app, clk, wall, health=lambda: _health(fragments=11))
-    _run_ticks(s, clk, wall, 120)             # 10 minutes of 5 s ticks
-    assert len(app.submitted("optimize")) == 1
-    _run_ticks(s, clk, wall, 180)             # keep ticking until the 900 s cooldown expires
-    assert len(app.submitted("optimize")) == 2
+    _run_ticks(s, clk, wall, 1)
+    assert app.calls == [("optimize", (True,), False)]
+    _run_ticks(s, clk, wall, 360)             # 1800 s more
+    assert app.calls == [("optimize", (True,), False)] * 3
 
 
 def test_tick_indexes_debounced_paths_and_reconciles_on_request(cfg):
@@ -474,13 +452,3 @@ def test_tick_requeues_drained_paths_when_submit_raises(cfg):
     assert sorted(s.invalidation.take_paths()) == ["C:/x.md", "C:/y.md"]
 
 
-def test_young_versions_alone_never_ask_for_an_optimize(cfg):
-    """LanceDB keeps every version younger than `cleanup_minutes` through any
-    number of optimizes, and each optimize adds a few. Counting them kept the
-    daemon rewriting an unchanged table once per cooldown."""
-    c = _cfg(cfg)
-    clk, wall = {"t": 1000.0}, {"t": 1_000_000.0}
-    app = RecordingApp()
-    s = _scheduler(c, app, clk, wall, health=lambda: _health(versions=185))
-    _run_ticks(s, clk, wall, 400)             # past two cooldowns
-    assert app.submitted("optimize") == []
