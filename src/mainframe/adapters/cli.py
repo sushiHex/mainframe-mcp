@@ -540,7 +540,31 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
     dr.add_argument("--first", type=int, default=0, help="only the first N summaries (default: all)")
     dr.add_argument("--extract-model", default="haiku")
     dr.add_argument("--audit-model", default="sonnet")
+    de = dsub.add_parser("export", help="copy one shadow session's committed record, and nothing a step "
+                                        "left uncommitted, into a new directory outside Git, for scoring")
+    de.add_argument("session", help="the session id")
+    de.add_argument("--out", required=True, help="new directory outside Git; it will hold session text")
+    de.add_argument("--until", help="ISO time with its zone (UTC): only the steps committed at or before it, "
+                                    "with the state rebuilt from their recorded replies")
     args = p.parse_args(argv)
+    if args.cmd == "distill" and args.distill_cmd == "export":
+        from datetime import datetime
+
+        from mainframe.distill import session as distill_session
+        config = config or load_config()
+        try:
+            until = None
+            if args.until is not None:
+                until = datetime.fromisoformat(args.until)
+                if until.tzinfo is None:
+                    raise ValueError("--until needs its zone: a UTC time such as 2026-12-31T23:59:59Z")
+            d = distill_session.export(Path(config["paths"]["mainframe_dir"]) / "distill" / "sessions",
+                                       args.session, args.out, until=until)
+        except (ValueError, OSError) as e:
+            print(f"mainframe: export refused ({e})", file=sys.stderr)
+            return 1
+        print(d)
+        return 0
     if args.cmd == "distill":
         # No config: replay reads only the transcripts it is given.
         from mainframe.distill import replay

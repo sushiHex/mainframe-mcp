@@ -287,3 +287,50 @@ def test_deep_copy_is_independent():
     a = deep_copy(DEFAULTS)
     a["search"]["candidate_pool"] = 1
     assert DEFAULTS["search"]["candidate_pool"] == 20
+
+
+def _config(tmp_path, data):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_distill_defaults_off_and_accepts_shadow(tmp_path):
+    assert load_config(tmp_path / "absent.json")["distill"] == {
+        "mode": "off", "projects": [], "interval_minutes": 30, "max_calls_per_day": 60}
+    cfg = load_config(_config(tmp_path, {"distill": {"mode": "shadow", "projects": ["alpha", "beta.js"],
+                                                     "max_calls_per_day": 4}}))
+    assert cfg["distill"]["mode"] == "shadow" and cfg["distill"]["projects"] == ["alpha", "beta.js"]
+
+
+@pytest.mark.parametrize("distill,match", [
+    ({"mode": "publish"}, "publish"),
+    ({"mode": "on"}, "distill.mode"),
+    ({"projects": "alpha"}, "distill.projects"),
+    ({"projects": ["../alpha"]}, "distill.projects"),
+    ({"projects": ["a/b"]}, "distill.projects"),
+    ({"projects": ["a\\b"]}, "distill.projects"),
+    ({"projects": ["C:/repos/alpha"]}, "distill.projects"),
+    ({"projects": [".hidden"]}, "distill.projects"),
+    ({"projects": ["alpha."]}, "distill.projects"),
+    ({"projects": ["al*"]}, "distill.projects"),
+    ({"projects": [1]}, "distill.projects"),
+    ({"interval_minutes": 0}, "distill.interval_minutes"),
+    ({"interval_minutes": True}, "distill.interval_minutes"),
+    ({"interval_minutes": 30.0}, "distill.interval_minutes"),
+    ({"interval_minutes": 1441}, "distill.interval_minutes"),          # a day at most
+    ({"interval_minutes": 10 ** 9}, "distill.interval_minutes"),
+    ({"max_calls_per_day": 3}, "distill.max_calls_per_day"),
+    ({"max_calls_per_day": "60"}, "distill.max_calls_per_day"),
+    ({"max_calls_per_day": False}, "distill.max_calls_per_day"),
+    ({"limit": 5}, "distill.limit"),
+])
+def test_distill_refusals(tmp_path, distill, match):
+    with pytest.raises(ConfigError, match=match):
+        load_config(_config(tmp_path, {"distill": distill}))
+
+
+@pytest.mark.parametrize("value", ["shadow", ["shadow"], None, 1])
+def test_distill_must_merge_to_a_mapping(tmp_path, value):
+    with pytest.raises(ConfigError, match="distill"):
+        load_config(_config(tmp_path, {"distill": value}))

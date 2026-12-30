@@ -68,6 +68,7 @@ class Mainframe:
         self.mutations = None        # attached by the daemon
         self.invalidation = None     # attached by the daemon
         self.nonce = None            # set by the daemon
+        self.distiller = None        # attached by the daemon in a distill mode other than off
         self.warm_up = None          # the startup warm-up's PHASE while one runs; None otherwise
         self.started_at = datetime.now()
 
@@ -185,8 +186,18 @@ class Mainframe:
             "scope": {"include": self.config["paths"].get("include_projects", []),
                       "exclude": self.config["paths"].get("exclude_projects", []),
                       "skipped_projects": getattr(self.lanes, "skipped_projects", 0)},
+            "distill": self._distill_status(),
             "recent_events": self.events.recent(20),
         }
+
+    def _distill_status(self) -> dict:
+        """The distiller's last published snapshot: a copy, never a scan."""
+        if self.distiller is None:
+            return {"mode": self.config.get("distill", {}).get("mode", "off"), "worker_alive": False}
+        try:
+            return self.distiller.status()
+        except Exception:
+            return {"mode": self.distiller.mode, "worker_alive": None}
 
     # ---- writes ----
 

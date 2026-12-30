@@ -60,7 +60,7 @@ def test_each_run_starts_fresh_and_keeps_every_reply(tmp_path):
         assert len((run / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 2
     assert result["abcdef12-0000"]["runs"][0] == {"run": 1, "summaries": 2, "live": 1, "pending": 0,
                                                   "cost_usd": 0.04, "error": ""}
-    assert sorted(p.name for p in (session / "summaries").iterdir()) == ["summary-01.md", "summary-02.md"]
+    assert sorted(p.name for p in (session / "summaries").iterdir()) == ["summary-001.md", "summary-002.md"]
 
 
 def test_the_model_never_sees_a_secret_and_neither_does_the_summary_copy(tmp_path):
@@ -68,7 +68,7 @@ def test_the_model_never_sees_a_secret_and_neither_does_the_summary_copy(tmp_pat
     model = Model()
     replay.replay([t], tmp_path / "out", call=model)
     assert all("correct-horse" not in prompt for _, prompt in model.prompts)
-    assert "correct-horse" not in (tmp_path / "out" / "s" / "summaries" / "summary-01.md").read_text(encoding="utf-8")
+    assert "correct-horse" not in (tmp_path / "out" / "s" / "summaries" / "summary-001.md").read_text(encoding="utf-8")
 
 
 def test_the_manifest_names_the_exact_state_machine(tmp_path):
@@ -127,6 +127,23 @@ def test_a_garbled_reply_is_a_failed_call_retried_once_then_the_run_stops(tmp_pa
     assert [m for m, _ in model.prompts] == ["haiku", "sonnet", "sonnet"]   # only the bad call is repeated
     calls = [json.loads(x) for x in (out / "s" / "run-1" / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [c["ok"] for c in calls] == [True, False, False] and calls[1]["reply"] == '{"retire": ['
+
+
+def test_a_garbled_replys_text_is_kept_in_calls_only_never_printed(tmp_path, capsys):
+    """Errors carry categories: a malformed reply can quote session text."""
+    t = transcript(tmp_path / "s.jsonl", TEXTS)
+
+    def garbled(m, prompt, **kw):
+        return {"ok": True, "text": "SECRET-REPLY-TEXT is not json", "cost_usd": 0.0, "error": ""}
+    out = tmp_path / "out"
+    lines = []
+    result = replay.replay([t], out, call=garbled, echo=lines.append)
+    run = result["s"]["runs"][0]
+    assert run["error"] == "summary 1 extract: bad_reply"
+    assert "SECRET" not in json.dumps(result) and "SECRET" not in "".join(lines)
+    calls = [json.loads(x) for x in (out / "s" / "run-1" / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [c["reply"] for c in calls] == ["SECRET-REPLY-TEXT is not json"] * 2
+    assert all("SECRET" not in c["error"] for c in calls)
 
 
 def test_a_reply_that_turns_good_on_the_retry_completes_the_summary(tmp_path):

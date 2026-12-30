@@ -17,6 +17,7 @@ from mainframe.service.mutations import QueueStopped
 from v2.conftest import held
 from v2.fakes import fake_models
 from v2.helpers import write_md
+from v2.test_distill_worker import projects_dir  # noqa: F401 (a fixture)
 
 # MCPServer's transport security rejects a portless Host header, and httpx
 # normalizes away a default-port URL's port — so the base_url carries an
@@ -626,3 +627,116 @@ def test_progress_bars_stay_disabled_when_the_hub_was_imported_first(cfg, store,
         assert hub.are_progress_bars_disabled()
     finally:
         hub.enable_progress_bars()
+
+
+# ---- the distiller (shadow mode) ----
+
+def _distilling(cfg, monkeypatch, pdir, call):
+    """Shadow mode with a fake call and a sandboxed projects directory."""
+    import functools
+    from mainframe.service.distiller import Distiller
+    cfg["distill"].update(mode="shadow", projects=["p"])
+    monkeypatch.setattr(dmod, "Distiller", functools.partial(Distiller, call=call,
+                                                             projects_dir=pdir))
+
+
+def _threads(name):
+    return [t for t in threading.enumerate() if t.name == name and t.is_alive()]
+
+
+def test_mode_off_starts_no_distiller(cfg, store, tmp_path):
+    d = _daemon(cfg, store, tmp_path)
+    with held(d), TestClient(d.build(), base_url=BASE) as c:
+        assert d.distiller is None and not _threads("distiller")
+        assert c.get("/status").json()["distill"] == {"mode": "off", "worker_alive": False}
+
+
+def test_shadow_mode_starts_and_stops_the_distiller_cleanly(cfg, store, tmp_path, monkeypatch, projects_dir):
+    _distilling(cfg, monkeypatch, projects_dir, call=lambda *a, **kw: {"ok": False, "error": "exit"})
+    d = _daemon(cfg, store, tmp_path)
+    with held(d), TestClient(d.build(), base_url=BASE) as c:
+        deadline = time.monotonic() + 10
+        while c.get("/status").json()["distill"]["initializing"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        st = c.get("/status").json()["distill"]
+        assert st["mode"] == "shadow" and st["initializing"] is False and st["worker_alive"] is True
+        assert d.app.distiller is d.distiller
+    assert not _threads("distiller") and d.distiller.join(timeout=0)
+    assert d.app.status()["distill"]["worker_alive"] is False
+
+
+def _blocked_in_a_call(cfg, store, tmp_path, monkeypatch, pdir):
+    """A daemon whose distiller is inside a call that ignores its cancel until
+    `release` is set, as a child slow to die would."""
+    from types import SimpleNamespace
+    from v2.test_distill_worker import SIDS, texts, write
+    entered, release = threading.Event(), threading.Event()
+
+    def call(model, prompt, cancel=None):
+        entered.set()
+        release.wait(30)
+        return {"ok": False, "text": "", "cost_usd": 0.0, "error": "cancelled"}
+    _distilling(cfg, monkeypatch, pdir, call)
+    (Path(cfg["paths"]["repos_dir"]) / "p").mkdir(parents=True, exist_ok=True)
+    pdir.mkdir()
+    d = _daemon(cfg, store, tmp_path)
+    d.distiller = dmod.Distiller(cfg, d.app.lanes, d.app.events)
+    d.distiller.run_round()                                       # the baseline
+    write(SimpleNamespace(pdir=pdir, repos=Path(cfg["paths"]["repos_dir"])),
+          "p", SIDS[0], texts("held"))
+    d.distiller.start()
+    assert entered.wait(10)
+    return d, release
+
+
+def test_release_holds_the_lock_until_the_distiller_has_exited(cfg, store, tmp_path, monkeypatch, projects_dir):
+    """The writer's invariant, extended: `.daemon.lock` is never released while
+    the distiller thread lives, even when nothing ran `_stop`."""
+    monkeypatch.setattr(dmod, "SLOW_STOP_WARN_SECONDS", 0.05)
+    d, release = _blocked_in_a_call(cfg, store, tmp_path, monkeypatch, projects_dir)
+    assert d.acquire()
+    probe = {}
+
+    def probe_then_release():
+        time.sleep(0.3)
+        other = Daemon(cfg, app=d.app)
+        probe["taken"] = other.acquire()
+        if probe["taken"]:
+            other.release()
+        release.set()
+    helper = threading.Thread(target=probe_then_release)
+    try:
+        helper.start()
+        d.release()
+        waited = release.is_set()
+    finally:
+        release.set()
+        helper.join(10)
+        d.release()
+    assert probe["taken"] is False, "release() freed the lock with the distiller alive"
+    assert waited and d.distiller.join(timeout=0) and not _threads("distiller")
+    replacement = Daemon(cfg, app=d.app)
+    assert replacement.acquire()
+    replacement.release()
+
+
+def test_stop_stops_the_distiller_first_and_waits_it_out(cfg, store, tmp_path, monkeypatch, projects_dir):
+    monkeypatch.setattr(dmod, "SLOW_STOP_WARN_SECONDS", 0.05)
+    monkeypatch.setattr(dmod, "DISTILL_STOP_SECONDS", 0.1)
+    d, release = _blocked_in_a_call(cfg, store, tmp_path, monkeypatch, projects_dir)
+    write_discovery(cfg, 1234, d.nonce)
+    assert d.acquire()
+    try:
+        stopping = threading.Thread(target=d._stop)
+        stopping.start()
+        stopping.join(1.0)
+        assert stopping.is_alive(), "_stop returned while the distiller was still running"
+        assert d.distiller.cancel.is_set() and read_discovery(cfg) is not None
+        assert Daemon(cfg, app=d.app).acquire() is False
+        release.set()
+        stopping.join(10)
+        assert not stopping.is_alive() and read_discovery(cfg) is None
+    finally:
+        release.set()
+        d.release()
+    assert not _threads("distiller")
