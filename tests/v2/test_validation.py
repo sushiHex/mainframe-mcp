@@ -13,6 +13,7 @@ from mainframe.app import Mainframe
 from mainframe.service.daemon import Daemon
 from v2.conftest import held
 from v2.fakes import fake_models
+from v2.helpers import BASE
 
 
 @contextlib.contextmanager
@@ -24,7 +25,7 @@ def local_session(config, log, timeout):
     daemon = Daemon(config, app=app)
     headers = {"Authorization": "Bearer " + config["service"]["token"]}
     try:
-        with held(daemon), TestClient(daemon.build(), base_url="http://127.0.0.1:8420",
+        with held(daemon), TestClient(daemon.build(), base_url=BASE,
                                      headers=headers) as client:
             yield client
     finally:

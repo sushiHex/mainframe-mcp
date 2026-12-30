@@ -6,7 +6,7 @@ import json
 import sys
 
 from mainframe.config import load_config
-from mainframe.service.discovery import probe
+from mainframe.service.discovery import auth_headers, base_url, probe
 
 _HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 # ASCII: this line reaches a host's log, often through cp1252 on Windows.
@@ -85,8 +85,8 @@ def make_post(config, http=None):
         ConnectionError if the daemon is not running or the healthz check
         fails.
     """
-    state = {"base": None, "headers": None}
-    token = config["service"].get("token")
+    headers = {**_HEADERS, **auth_headers(config)}
+    url = None                    # the daemon's MCP address, cached only while it works
 
     def _http():
         nonlocal http
@@ -96,29 +96,26 @@ def make_post(config, http=None):
         return http
 
     def _discover():
+        nonlocal url
         # ONE liveness check, shared with the CLI: a daemon.json alone
         # proves nothing — the port may have been recycled by another service.
         info = probe(config, _http())
         if not info:
             raise ConnectionError(_NOT_RUNNING)
-
-        mcp_headers = dict(_HEADERS)
-        if token:
-            mcp_headers["Authorization"] = f"Bearer {token}"
-        state["base"] = f"http://127.0.0.1:{info['port']}/mcp"
-        state["headers"] = mcp_headers
+        url = base_url(info) + "/mcp"
 
     def _send(body):
+        nonlocal url
         try:
-            r = _http().post(state["base"], content=json.dumps(body), headers=state["headers"])
+            r = _http().post(url, content=json.dumps(body), headers=headers)
             r.raise_for_status()
             return r.json() if r.content else None
         except Exception:
-            state["base"] = None      # an address stays cached only while it works
+            url = None
             raise
 
     def post(body):
-        cached = state["base"] is not None
+        cached = url is not None
         if not cached:
             _discover()
         try:

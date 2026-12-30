@@ -7,13 +7,28 @@ so it is safe inside filter strings; `doc_path` never is.
 
 import hashlib
 import os
+from pathlib import Path
 
 
 def canonical(path) -> str:
     """Absolute, symlink-resolved, case-folded (Windows), forward-slash path."""
-    p = os.path.realpath(str(path))
-    p = os.path.normcase(p)
-    return p.replace("\\", "/")
+    return folded(os.path.realpath(str(path)))
+
+
+def folded(real: str) -> str:
+    """The canonical spelling of a path `realpath` has already resolved."""
+    return os.path.normcase(real).replace("\\", "/")
+
+
+def dir_prefix(path) -> str:
+    """What every canonical path under the directory `path` starts with."""
+    return canonical(path).rstrip("/") + "/"
+
+
+def in_git_checkout(path) -> bool:
+    """Is `path` in a Git working tree? A linked worktree's `.git` is a file."""
+    resolved = Path(path).resolve()
+    return any((p / ".git").exists() for p in (resolved, *resolved.parents))
 
 
 def doc_id(canonical_path: str) -> str:

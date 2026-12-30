@@ -3,6 +3,7 @@ import weakref
 
 import pytest
 
+from mainframe.core.device import ModelUnavailable
 from mainframe.core.models import Models, is_device_failure
 from mainframe.service.events import EventStore
 from v2.fakes import fake_models
@@ -17,8 +18,9 @@ def test_windows_commit_failure_has_guidance_without_becoming_a_device_retry(cfg
         raise OSError("synthetic allocation failure (os error 1455)")
 
     models = Models(cfg, embedder_factory=load, events=events, clock=lambda: 0)
-    with pytest.raises(OSError, match="1455"):
+    with pytest.raises(ModelUnavailable, match="1455") as caught:
         models.invoke("embedder", lambda model: None)
+    assert isinstance(caught.value.__cause__, OSError)
     state = models.state()["embedder"]
     assert "system commit" in state["guidance"]
     assert "page file" in state["guidance"]

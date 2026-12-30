@@ -86,12 +86,7 @@ class Daemon:
         the thread that acquired — which is the thread `serve()` releases on."""
         if not self._lock.is_locked:
             return
-        if self.distiller is not None:
-            self.distiller.stop(timeout=0)
-            self._await("distiller", self.distiller.join)
-        if self.mutations is not None:
-            self.mutations.stop(timeout=0)
-            self._await_writer()
+        self._await_workers()
         self._lock.release()
 
     @property
@@ -118,7 +113,7 @@ class Daemon:
                                is_relevant=app.lanes.could_belong,
                                is_relevant_dir=app.lanes.dir_matters)
         self.scheduler = Scheduler(app, self.invalidation, self.watcher, self.mutations, self.config)
-        app.mutations, app.invalidation, app.nonce = self.mutations, self.invalidation, self.nonce
+        app.mutations, app.nonce = self.mutations, self.nonce
 
     def _start(self):
         app = self.app
@@ -141,9 +136,8 @@ class Daemon:
     def _stop(self):
         # Tolerates components that never started: `mount()` runs on_shutdown
         # even when on_startup raised half-way through.
-        # The distiller first: its call is cancelled now, so its child's kill
-        # overlaps the rest of the shutdown instead of following it.
-        distiller_gone = self.distiller.stop(timeout=DISTILL_STOP_SECONDS) if self.distiller else True
+        if self.distiller:
+            self.distiller.stop(timeout=DISTILL_STOP_SECONDS)      # cancels its call and kills the child
         if self.scheduler:
             self.scheduler.stop()
         if self.watcher:
@@ -158,30 +152,25 @@ class Daemon:
             # guarantees. A stopped queue reports depth 0 / running None.
             with contextlib.suppress(Exception):
                 app.events.emit("daemon.stop", pid=os.getpid(), clean=clean)
-        if not clean:
-            # The lock is held until `release()` anyway; waiting here as well
-            # keeps the ORDER right — discovery must not be withdrawn while
-            # this daemon can still be writing.
-            self._await_writer()
-        if not distiller_gone:
-            self._await("distiller", self.distiller.join)
+        # The lock is held until `release()` anyway; waiting here as well keeps
+        # the ORDER right — discovery must not be withdrawn while this daemon
+        # can still be writing.
+        self._await_workers()
         self._remove_own_discovery()
 
-    def _await_writer(self):
-        if self.mutations is not None:
-            self._await("mutation worker", self.mutations.join)
-
-    def _await(self, what: str, join):
-        """Block until a worker is gone. Silent when it already is, so
-        `release()` can call it unconditionally; loud when it is not, because
-        the wait is unbounded on purpose (see `release`)."""
-        if join(timeout=0):
-            return
-        logger.error("%s is still running; holding %s until it exits", what, lock_path(self.config))
-        waited = 0.0
-        while not join(timeout=SLOW_STOP_WARN_SECONDS):
-            waited += SLOW_STOP_WARN_SECONDS
-            logger.warning("still waiting for the %s after %.0fs", what, waited)
+    def _await_workers(self):
+        """Stop the distiller and the writer (idempotent) and block until both
+        threads are gone. Silent when they already are, so it can be called
+        unconditionally; loud when one is not, because the wait is unbounded on
+        purpose (see `release`)."""
+        for what, worker in (("distiller", self.distiller), ("mutation worker", self.mutations)):
+            if worker is None or worker.stop(timeout=0):
+                continue
+            logger.error("%s is still running; holding %s until it exits", what, lock_path(self.config))
+            waited = 0.0
+            while not worker.join(timeout=SLOW_STOP_WARN_SECONDS):
+                waited += SLOW_STOP_WARN_SECONDS
+                logger.warning("still waiting for the %s after %.0fs", what, waited)
 
     def _remove_own_discovery(self):
         """Unpublish daemon.json, but ONLY while it is still ours: a newer

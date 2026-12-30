@@ -33,6 +33,7 @@ Pure functions only — no model, LanceDB, or mainframe imports — so this runs
 against archived --details files with nothing GPU-resident.
 """
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 
@@ -320,15 +321,12 @@ def diff_records(base_queries: list, other_queries: list, params_match: bool = T
 
 def summarize_classes(rows: list) -> dict:
     """class -> count, over the rows diff_records produced."""
-    counts = {}
-    for row in rows:
-        counts[row["class"]] = counts.get(row["class"], 0) + 1
-    return counts
+    return dict(Counter(row["class"] for row in rows))
 
 
-def _aggregates(queries: list) -> dict:
-    """hit@1, hit@3, MRR, text@1 recomputed straight from the records — the
-    same formulas eval/evaluate.py's evaluate() uses."""
+def aggregates(queries: list) -> dict:
+    """hit@1, hit@3, MRR, text@1 of judged queries: evaluate.py scores a run
+    with this, and the diff recomputes them from the records with it."""
     n = len(queries)
     if not n:
         return {"hit_at_1": 0.0, "hit_at_3": 0.0, "mrr": 0.0, "text_match_at_1": 0.0}
@@ -343,7 +341,7 @@ def aggregate_deltas(base_queries: list, other_queries: list) -> dict:
     """{"metric": (base, other, delta), ...} recomputed from the records
     themselves, so the diff is self-checking against whatever the two
     results files reported rather than trusting them blindly."""
-    b, o = _aggregates(base_queries), _aggregates(other_queries)
+    b, o = aggregates(base_queries), aggregates(other_queries)
     return {k: (b[k], o[k], o[k] - b[k]) for k in b}
 
 

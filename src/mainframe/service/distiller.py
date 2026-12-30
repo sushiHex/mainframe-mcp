@@ -44,8 +44,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from mainframe.distill import budget as budget_mod
+from mainframe.core.paths import in_git_checkout
 from mainframe.distill import session, source
+from mainframe.distill import budget as budget_mod
 from mainframe.distill.runner import claude_call
 from mainframe.memory.atomic import write_atomic
 from mainframe.service.scheduler import retry_cooldown
@@ -54,11 +55,6 @@ logger = logging.getLogger(__name__)
 BASELINE_SCHEMA = 1
 MIN_WAKE_SECONDS = 1.0
 MAX_WAKE_SECONDS = 24 * 3600.0      # the config's bound; Event.wait past threading.TIMEOUT_MAX raises
-MODELS = ("haiku", "sonnet")        # extract, audit: part of every session's pin
-
-
-def _key(path) -> str:
-    return source.fold(path)
 
 
 class Distiller:
@@ -67,16 +63,15 @@ class Distiller:
         cfg = config["distill"]
         self.mode, self.allow, self.interval = cfg["mode"], list(cfg["projects"]), 60.0 * cfg["interval_minutes"]
         self.lanes, self.events = lanes, events
-        self.root = Path(config["paths"]["mainframe_dir"]) / "distill"
-        self.sessions_root = self.root / "sessions"
+        self.sessions_root = session.sessions_root(config)
+        self.root = self.sessions_root.parent
         self.projects_dir = Path(projects_dir) if projects_dir is not None else Path.home() / ".claude" / "projects"
         self.budget = budget_mod.Budget(self.root / "budget.json", cfg["max_calls_per_day"], clock=today)
         # The code in memory, pinned once: a wheel installed under a running
         # daemon changes the sources on disk, not what this process runs.
-        self.pin = pin or session.running_pin(*MODELS)
+        self.pin = pin or session.running_pin()
         self._call, self._clock = call or claude_call, clock
-        self.cancel = threading.Event()          # handed to every call: a stop kills the child
-        self._stopping = threading.Event()
+        self.cancel = threading.Event()          # the worker is stopping; handed to every call, whose child it kills
         self._thread = None
         self._sessions: dict[str, session.Session] = {}
         self._hydrated = False
@@ -107,7 +102,7 @@ class Distiller:
     def start(self):
         # Session records hold session text: never inside a Git checkout,
         # where one `git add -A` would commit them (replay refuses the same).
-        if session.in_git_checkout(self.root):
+        if in_git_checkout(self.root):
             self._refused_why = "git_checkout"
             logger.warning("distiller not started: %s is inside a Git checkout", self.root)
             self._publish_quietly()
@@ -118,7 +113,6 @@ class Distiller:
 
     def stop(self, timeout=None) -> bool:
         """Ask the worker to stop, cancelling its call; True once it is gone."""
-        self._stopping.set()
         self.cancel.set()
         return self.join(timeout)
 
@@ -130,7 +124,7 @@ class Distiller:
         return not t.is_alive()
 
     def _run(self):
-        while not self._stopping.is_set():
+        while not self.cancel.is_set():
             try:
                 worked = self.run_round()
             except Exception as e:        # a defect, or an unreadable sessions directory: retried
@@ -139,7 +133,7 @@ class Distiller:
                 logger.warning("distiller round failed: %s", type(e).__name__)
                 self._publish_quietly()
             if not worked:
-                self._stopping.wait(self.wake_in())
+                self.cancel.wait(self.wake_in())
 
     def wake_in(self) -> float:
         """min(interval, the earliest cooldown still ahead)."""
@@ -162,47 +156,46 @@ class Distiller:
         live = self._unambiguous(found)
         now = self._clock()
         for sid, (name, p) in live.items():
-            if sid in self._sessions or self._skip.get(_key(p), -math.inf) > now:
+            key = source.fold(p)
+            if sid in self._sessions or self._skip.get(key, -math.inf) > now:
                 continue
             try:
                 self._take_up(sid, name, p, projects[name], sizes[name])
             except Exception as e:            # one transcript's defect: it cools down, the round goes on
-                n = self._skips[_key(p)] = self._skips.get(_key(p), 0) + 1
-                self._skip[_key(p)] = now + retry_cooldown(n)
+                n = self._skips[key] = self._skips.get(key, 0) + 1
+                self._skip[key] = now + retry_cooldown(n)
                 self._last_error = "internal"
                 logger.warning("distiller take-up failed: %s", type(e).__name__)
         active = {sid for sid in live if sid in self._sessions and self._sessions[sid].status == "active"}
         # A cooldown outlives only an eligible session: no other may wake the worker.
         self._deadline = {k: v for k, v in self._deadline.items() if k in active}
-        order = sorted(sid for sid in active if self._deadline.get(sid, -math.inf) <= now)
-        worked = False
         # A spent budget does not skip the round: every session is still
         # classified (frozen, changed, blocked need no call), and apply_next
         # refuses the step itself before any call.
-        if order:
-            order = self._rotate(order)
+        order = self._rotate(sorted(sid for sid in active if self._deadline.get(sid, -math.inf) <= now))
         if order and not self._ledger_path.is_file():
             # Deleted since the directory was made: a reservation would be
             # counted with no line to record it. Nothing runs until it is back.
             self._ledger["fault"], self._last_error = "missing", "attempts"
             order = []
+        worked = False
         for sid in order:
-            if self._stopping.is_set() or self._halted:
+            if self.cancel.is_set() or self._halted:
                 break
             name, path = live[sid]
             s = self._sessions[sid]
             try:
                 o = session.bind(s, name, path, projects[name]) or \
-                    session.apply_next(s, self._ask, self.budget, *MODELS, pin=self.pin, attempts=self._record)
+                    session.apply_next(s, self._ask, self.budget, pin=self.pin, attempts=self._record)
             except Exception as e:            # a defect: this session's failure, never the round's
                 logger.warning("distiller session failed: %s", type(e).__name__)
                 o = session.Outcome("failed", "internal")
             self._note(sid, name, s, o)                   # after the commit: an event never re-runs a step
             self._publish()                               # after the note: its error shows at once
             if o.kind == "step":
+                worked = True
                 self._served(sid)
-            worked |= o.kind == "step"
-            if o.kind == "cancelled":
+            elif o.kind == "cancelled":
                 break
         self._last_pass = datetime.now().isoformat(timespec="seconds")
         self._publish()
@@ -476,15 +469,15 @@ class Distiller:
                     with os.scandir(d) as entries:
                         for e in entries:
                             if os.path.normcase(e.name).endswith(".jsonl") and e.is_file():
-                                out[_key(Path(e.path))] = e.stat().st_size
+                                out[source.fold(e.path)] = e.stat().st_size
             return out
         except OSError:
             return None
 
     def _take_up(self, sid: str, project: str, path: Path, project_path: Path, sizes: dict):
-        key = _key(path)
         if not session.is_session_id(sid):     # not a main-thread transcript of ours
             return
+        key = source.fold(path)
         if key in sizes and not self._grew(path, key, sizes[key]):
             return
         try:
@@ -525,7 +518,7 @@ class Distiller:
         try:
             if path.stat().st_size <= size:
                 return False
-            pairs, end = source.checkpoints(path, self._scanned.get(key) or source.cursor_at(path, size))
+            pairs, end = source.checkpoints(path, self._scanned.get(key) or source.cursor_at(path, size), limit=1)
         except source.TranscriptChanged:
             self._scanned.pop(key, None)
             return False

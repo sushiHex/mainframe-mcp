@@ -6,7 +6,7 @@ import pytest
 from mainframe.core.paths import canonical
 from mainframe.memory.frontmatter import render
 from mainframe.memory.lanes import ADHOC_PROJECT, AGENT_DIRS, Lanes, capture_id_of
-from v2.helpers import write_md
+from v2.helpers import link_dir, write_md
 
 
 def _repo(cfg, name):
@@ -61,14 +61,13 @@ def test_capture_lane_layout_and_exclusions(cfg):
     L = Lanes(cfg)
     d = L.capture_dir("proj")
     write_md(d / "2026-01-01-000000-ab12cd34-ef56ab78.md", render({"capture_id": "ef56ab78"}) + "# S\n")
-    write_md(L.quarantine_dir("proj") / "junk.md", "# junk")
+    write_md(L.capture_dir("proj") / "quarantine" / "junk.md", "# junk")
     write_md(L.overflow_dir("proj") / "over.md", "# over")
     write_md(L.capture_dir(ADHOC_PROJECT) / "2026-01-01-000001-x-y.md", "# adhoc")
     files = L.capture_files()
     assert sorted(Path(f.path).name for f in files) == ["2026-01-01-000000-ab12cd34-ef56ab78.md", "2026-01-01-000001-x-y.md"]
     assert {f.lane for f in files} == {"capture"}
     assert {f.project for f in files} == {"proj", ADHOC_PROJECT}
-    assert [f.project for f in L.capture_files("proj")] == ["proj"]
 
 
 def test_capture_id_from_frontmatter_or_body(tmp_path):
@@ -109,13 +108,6 @@ def test_unsafe_project_or_slug_is_rejected(cfg):
         with pytest.raises(ValueError):
             L.capture_dir(bad)
     assert L.capture_dir(ADHOC_PROJECT).name == ADHOC_PROJECT   # _adhoc stays valid
-
-
-def test_capture_files_validates_explicit_project(cfg):
-    L = Lanes(cfg)
-    for bad in ("../evil", "C:/evil", "a/b", ".hidden", ""):
-        with pytest.raises(ValueError):
-            L.capture_files(bad)
 
 
 def test_an_agents_working_tree_is_not_the_projects_knowledge(cfg):
@@ -186,34 +178,10 @@ def test_linked_project_dirs_are_not_enumerated_twice(cfg):
     real = _repo(cfg, "Real")
     doc = write_md(real / "docs" / "a.md", "# a")
     link = Path(cfg["paths"]["repos_dir"]) / "Link"
-    try:
-        import _winapi
-        _winapi.CreateJunction(str(real), str(link))
-    except (ImportError, AttributeError, OSError):
-        try:
-            os.symlink(real, link, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            pytest.skip("cannot create a directory link here")
+    link_dir(real, link)
     files = L.knowledge_files()
     assert [f.path for f in files] == [canonical(doc)] and files[0].project == "Real"
     assert L.resolve(link / "docs" / "a.md") == files[0]
-
-
-def _link_dir(target: Path, link: Path):
-    """A directory link, by whatever mechanism this machine allows. A Windows
-    junction needs no privilege, which is exactly why it is the realistic
-    containment threat here."""
-    link.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import _winapi
-        _winapi.CreateJunction(str(target), str(link))
-        return
-    except (ImportError, AttributeError, OSError):
-        pass
-    try:
-        os.symlink(target, link, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip("cannot create a directory link here")
 
 
 def test_a_link_out_of_the_project_is_not_enumerated(cfg, tmp_path):
@@ -226,7 +194,7 @@ def test_a_link_out_of_the_project_is_not_enumerated(cfg, tmp_path):
     write_md(outside / "secret.md", "# secret\n")
     r = _repo(cfg, "proj")
     inside = write_md(r / "docs" / "ok.md", "# ok\n")
-    _link_dir(outside, r / "docs" / "linked")
+    link_dir(outside, r / "docs" / "linked")
 
     L = Lanes(cfg)
     assert [f.path for f in L.knowledge_files()] == [canonical(inside)]
@@ -247,7 +215,7 @@ def test_a_link_into_a_non_knowledge_dir_is_not_a_knowledge_file(cfg):
     r = _repo(cfg, "proj")
     write_md(r / "src" / "x.md", "# not knowledge\n")
     write_md(r / "docs" / "real.md", "# knowledge\n")
-    _link_dir(r / "src", r / "docs" / "vendor")
+    link_dir(r / "src", r / "docs" / "vendor")
 
     enumerated = {f.path for f in L.knowledge_files()}
     resolvable = {canonical(p) for p in Path(cfg["paths"]["repos_dir"]).rglob("*")
@@ -256,13 +224,41 @@ def test_a_link_into_a_non_knowledge_dir_is_not_a_knowledge_file(cfg):
     assert enumerated == {canonical(r / "docs" / "real.md")}
 
 
+def test_a_file_that_cannot_be_inspected_is_not_a_missing_file(cfg, monkeypatch):
+    """A rescan deletes the rows of what no longer resolves, so "could not
+    look" must raise. `Path.is_file` tells the two apart where Python does
+    (before 3.14); `os.path.isfile` answers False to both."""
+    note = write_md(_repo(cfg, "proj") / "docs" / "note.md", "# note\n")
+
+    def refuse(self, **_):
+        raise PermissionError(13, "Access is denied", str(self))
+
+    monkeypatch.setattr(Path, "is_file", refuse)
+    with pytest.raises(PermissionError):
+        Lanes(cfg).resolve(note)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a file name cannot hold a backslash here")
+def test_membership_is_judged_on_the_path_that_is_stored(cfg):
+    """The canonical spelling turns a backslash into a slash. Judged on its
+    own name, `docs/sub\\README.md` was a member while the path stored for it
+    was another file's: the README the lane leaves out."""
+    docs = _repo(cfg, "proj") / "docs"
+    write_md(docs / "sub" / "README.md", "# left out\n")
+    write_md(docs / "sub\\README.md", "# odd name\n")
+    write_md(docs / "no\\file.md", "# its stored path does not exist\n")
+    L = Lanes(cfg)
+    assert L.knowledge_files() == []
+    assert L.resolve(docs / "sub\\README.md") is None
+
+
 def test_a_link_within_the_project_enumerates_the_file_once(cfg):
     """Containment is about leaving the root, not about links: a link that
     stays inside still yields its target, exactly once — the canonical path is
     the document's identity, and both spellings resolve to it."""
     r = _repo(cfg, "proj")
     note = write_md(r / "research" / "note.md", "# note\n")
-    _link_dir(r / "research", r / "docs" / "linked")
+    link_dir(r / "research", r / "docs" / "linked")
 
     files = Lanes(cfg).knowledge_files()
     assert [f.path for f in files] == [canonical(note)]
@@ -270,7 +266,7 @@ def test_a_link_within_the_project_enumerates_the_file_once(cfg):
 
 def test_a_capture_link_out_of_the_lane_is_not_enumerated(cfg, tmp_path):
     """The capture lane is flat, so only a FILE link can leave it — which needs
-    a privilege Windows does not grant by default. `_within` below carries the
+    a privilege Windows does not grant by default. The next test carries the
     unconditional coverage of the shared predicate."""
     L = Lanes(cfg)
     outside = write_md(tmp_path / "outside" / "secret.md", "# secret\n")
@@ -285,28 +281,27 @@ def test_a_capture_link_out_of_the_lane_is_not_enumerated(cfg, tmp_path):
     assert L.resolve(link) is None
 
 
-def test_within_is_a_prefix_test_on_whole_segments(cfg):
-    """The containment predicate both enumerators share. Whole segments, or
+def test_containment_is_a_prefix_test_on_whole_segments():
+    """The containment predicate every lane rule shares. Whole segments, or
     `repos/proj-old` would count as inside `repos/proj`."""
-    W = Lanes(cfg)._within
-    assert W("c:/repos/proj", "c:/repos/proj") is True
-    assert W("c:/repos/proj/", "c:/repos/proj/docs/a.md") is True
-    assert W("c:/repos/proj", "c:/repos/proj-old/docs/a.md") is False
-    assert W("c:/repos/proj", "c:/repos/other/docs/a.md") is False
-    assert W("c:/repos/proj", "c:/secrets/x.md") is False
-    # Folding case and separators is `canonical()`'s job, not `_within`'s —
-    # `_within` compares strings that are already canonical. Windows normcase
-    # makes these one path; on POSIX they are genuinely two, so asserting True
-    # unconditionally was asserting the platform rather than the contract.
-    folded = os.path.normcase("C:\\repos\\Proj").replace("\\", "/")
-    assert W(folded, "c:/repos/proj/docs/a.md") is (os.name == "nt")
+    rel = Lanes._rel_parts
+    assert rel("c:/repos/proj", "c:/repos/proj") == ()
+    assert rel("c:/repos/proj/docs/a.md", "c:/repos/proj/") == ("docs", "a.md")
+    assert rel("c:/repos/proj-old/docs/a.md", "c:/repos/proj") is None
+    assert rel("c:/repos/other/docs/a.md", "c:/repos/proj") is None
+    assert rel("c:/secrets/x.md", "c:/repos/proj") is None
+    # Windows folds case, so these are one path; on POSIX they are genuinely
+    # two, and asserting a match unconditionally would assert the platform
+    # rather than the contract.
+    inside = rel("c:/repos/proj/docs/a.md", "C:\\repos\\Proj")
+    assert inside == (("docs", "a.md") if os.name == "nt" else None)
 
 
 def test_resolve_capture_lane_and_scope(cfg):
     L = Lanes(cfg)
     cap = write_md(L.capture_dir("proj") / "2026-01-01-000000-s-c.md", "# cap")
-    q = write_md(L.quarantine_dir("proj") / "x.md", "# quarantined")
-    assert L.resolve(cap) == next(f for f in L.capture_files("proj"))
+    q = write_md(L.capture_dir("proj") / "quarantine" / "x.md", "# quarantined")
+    assert L.resolve(cap) == next(iter(L.capture_files()))
     assert L.resolve(q) is None
     cfg["paths"]["exclude_projects"] = ["proj"]
     assert Lanes(cfg).resolve(write_md(_repo(cfg, "proj") / "docs" / "a.md", "# a")) is None
@@ -357,7 +352,7 @@ def test_could_belong_is_a_pure_string_predicate(cfg):
     assert L.could_belong(Path(cfg["paths"]["repos_dir"]) / "loose.md") is False
     assert L.could_belong(Path(cfg["paths"]["repos_dir"]) / ".hidden" / "docs" / "x.md") is False
     assert L.could_belong(L.capture_dir("proj") / "2026-01-01-000000-s-c.md") is True
-    assert L.could_belong(L.quarantine_dir("proj") / "x.md") is False
+    assert L.could_belong(L.capture_dir("proj") / "quarantine" / "x.md") is False
     assert L.could_belong(Path(cfg["paths"]["mainframe_dir"]) / ".lancedb" / "x.md") is False
     assert L.could_belong(Path(cfg["paths"]["mainframe_dir"]).parent / "elsewhere" / "docs" / "a.md") is False
     cfg["paths"]["exclude_projects"] = ["proj"]

@@ -2,28 +2,17 @@
 and the eval/details_diff.py diff tool. No model, LanceDB, or mainframe
 imports — everything here is fed fake raw_results/reranked rows shaped like
 the real ones store.search()/reranker.rerank() produce."""
-import importlib.util
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def _load(name, rel):
-    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from v2.helpers import load_script
 
 
 # ---------- 1. judge_query: pool membership + reranked rank ----------
 
 def test_judge_query_pool_membership_and_reranked_rank():
-    ev = _load("eval_evaluate_details_1", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_1", "eval/evaluate.py")
 
     # Six unrelated candidates, then the expected file at pool position 7
     # (1-based), reranked to position 2.
@@ -63,7 +52,7 @@ def test_judge_query_distinguishes_file_level_from_text_level_pool_rank():
     """Gap 2: pool presence is judged on doc_path (any chunk of the expected
     FILE), but text_match needs the ANSWER passage -- the file can sit in
     the pool well before the chunk that actually contains the phrase."""
-    ev = _load("eval_evaluate_details_1b", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_1b", "eval/evaluate.py")
 
     raw_results = [{"doc_path": "c:/r/p/docs/other.md", "text": "irrelevant"}]           # rank 1
     raw_results.append({"doc_path": "c:/r/p/docs/target.md", "text": "no phrase here"})  # rank 2: file, no text
@@ -81,7 +70,7 @@ def test_judge_query_full_ordering_survives_a_narrow_top_k():
     """Gap 1: expected_full_rank comes from the reranker's FULL ordering
     (full_reranked), not the scored top-k window -- it can see rank 7 even
     when found_rank (bounded by the window) reports null."""
-    ev = _load("eval_evaluate_details_1c", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_1c", "eval/evaluate.py")
 
     raw_results = [{"doc_path": f"c:/r/p/docs/other{i}.md", "text": "irrelevant"} for i in range(9)]
     raw_results.append({"doc_path": "c:/r/p/docs/target.md", "text": "the answer"})
@@ -119,7 +108,7 @@ class _FixtureEmbedder:
 
 
 def test_evaluate_aggregates_match_hand_computed_values():
-    ev = _load("eval_evaluate_details_2", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_2", "eval/evaluate.py")
 
     raw_a = [{"doc_path": "c:/r/p/docs/x.md", "text": "irrelevant"},
              {"doc_path": "c:/r/p/docs/a.md", "text": "the answer is 42"}]
@@ -170,7 +159,7 @@ def test_evaluate_details_requests_full_ordering_without_moving_aggregates():
     scored window off the front of it. Aggregates must come out
     byte-identical either way, and the details record must see rank 7 where
     the aggregate-only path only ever reports null."""
-    ev = _load("eval_evaluate_details_gap1", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_gap1", "eval/evaluate.py")
 
     raw_deep = [{"doc_path": f"c:/r/p/docs/other{i}.md", "text": "irrelevant"} for i in range(9)]
     raw_deep.append({"doc_path": "c:/r/p/docs/target.md", "text": "the answer is here"})
@@ -219,7 +208,7 @@ def _record(found_rank, pool_rank, in_pool=True, text_match=False):
 
 
 def test_classify_returns_each_class_exactly_once():
-    dd = _load("eval_details_diff_3", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_3", "eval/details_diff.py")
 
     embedder_case = dd.classify(_record(2, 5, True), _record(None, None, False))
     reranker_case = dd.classify(_record(1, 3, True), _record(3, 3, True))
@@ -237,7 +226,7 @@ def test_classify_returns_each_class_exactly_once():
 
 
 def test_aggregate_deltas_matches_hand_computed_value():
-    dd = _load("eval_details_diff_3b", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_3b", "eval/details_diff.py")
 
     base_queries = [
         {"index": 0, "found_rank": 1, "text_match_at_1": True},
@@ -262,7 +251,7 @@ def test_classify_passage_lost_in_both_branches():
     """Gap 3: the file stayed in the pool under both runs, but the answer
     PASSAGE (not just the file) left it -- distinct from POOL_RANK/OTHER,
     and available whether or not the two runs used the same embedder."""
-    dd = _load("eval_details_diff_gap3_passage", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_gap3_passage", "eval/details_diff.py")
 
     base = {"found_rank": 1, "text_match_at_1": True,
             "pool": {"expected_in_pool": True, "expected_best_pool_rank": 1,
@@ -289,7 +278,7 @@ def _full_order_entry(doc_path, chunk_index, rank=1, expected=True, text_match=F
 # not the same embedder name ----------
 
 def test_diff_records_uses_attributing_label_when_candidate_sets_are_identical():
-    dd = _load("eval_details_diff_r3_rule1a", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule1a", "eval/details_diff.py")
     shared_full_order = [_full_order_entry("a.md", 0), _full_order_entry("b.md", 1, rank=2, expected=False)]
     common_pool = {"size": 2, "expected_in_pool": True, "expected_best_pool_rank": 1,
                    "expected_text_in_pool": True, "expected_text_pool_rank": 1}
@@ -311,7 +300,7 @@ def test_diff_records_falls_back_to_factual_label_when_one_candidate_swapped():
     """Same embedder-name situation as before, but the pool ACTUALLY
     changed (one candidate swapped) -- must get the factual label with a
     reason, not RERANKER."""
-    dd = _load("eval_details_diff_r3_rule1b", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule1b", "eval/details_diff.py")
     base_full_order = [_full_order_entry("a.md", 0), _full_order_entry("b.md", 1, rank=2)]
     other_full_order = [_full_order_entry("a.md", 0), _full_order_entry("c.md", 1, rank=2)]  # b -> c
     common_pool = {"size": 2, "expected_in_pool": True, "expected_best_pool_rank": 1,
@@ -331,7 +320,7 @@ def test_diff_records_falls_back_to_factual_label_when_one_candidate_swapped():
 
 
 def test_diff_records_treats_missing_full_order_as_unrecorded():
-    dd = _load("eval_details_diff_r3_rule1c", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule1c", "eval/details_diff.py")
     base_q = [{"index": 0, "expected_file": "a.md", "found_rank": 1, "text_match_at_1": True,
                "expected_full_rank": 1, "expected_text_full_rank": 1,
                "pool": {"size": 2, "expected_in_pool": True, "expected_best_pool_rank": 1,
@@ -349,7 +338,7 @@ def test_diff_records_treats_missing_full_order_as_unrecorded():
 
 
 def test_diff_records_forces_factual_label_when_params_differ_despite_identical_candidates():
-    dd = _load("eval_details_diff_r3_rule1d", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule1d", "eval/details_diff.py")
     shared_full_order = [_full_order_entry("a.md", 0), _full_order_entry("b.md", 1, rank=2)]
     common_pool = {"size": 2, "expected_in_pool": True, "expected_best_pool_rank": 1,
                    "expected_text_in_pool": True, "expected_text_pool_rank": 1}
@@ -370,7 +359,7 @@ def test_compare_gates_attribution_on_candidate_identity_not_embedder_name():
     """The root-cause fix: a DIFFERENT embedder name no longer forces
     factual labels for every row -- query 0's candidate set happens to be
     identical (attribution allowed), query 1's differs (factual only)."""
-    dd = _load("eval_details_diff_r3_compare", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_compare", "eval/details_diff.py")
     shared_full_order = [_full_order_entry("a.md", 0), _full_order_entry("x.md", 1, rank=2)]
     differing_full_order = [_full_order_entry("b.md", 0), _full_order_entry("y.md", 1, rank=2)]
     common_params = {"candidate_pool": 20, "rerank_top_k": 3, "chunk_size": 256, "overlap_ratio": 0.35}
@@ -409,7 +398,7 @@ def test_compare_gates_attribution_on_candidate_identity_not_embedder_name():
 
 
 def test_compare_same_embedder_and_identical_pool_uses_attribution_labels():
-    dd = _load("eval_details_diff_r3_compare_same", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_compare_same", "eval/details_diff.py")
     shared_full_order = [_full_order_entry("a.md", 0), _full_order_entry("x.md", 1, rank=2)]
     common_params = {"candidate_pool": 20, "rerank_top_k": 3, "chunk_size": 256, "overlap_ratio": 0.35}
     common_pool = {"size": 2, "expected_in_pool": True, "expected_best_pool_rank": 1,
@@ -436,7 +425,7 @@ def test_compare_same_embedder_and_identical_pool_uses_attribution_labels():
 # even if found_rank/text_match_at_1 did not ----------
 
 def test_changed_full_rank_movement_produces_one_row_even_with_found_rank_unchanged():
-    dd = _load("eval_details_diff_r3_rule2", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule2", "eval/details_diff.py")
     common_pool = {"size": 20, "expected_in_pool": True, "expected_best_pool_rank": 5,
                    "expected_text_in_pool": True, "expected_text_pool_rank": 5}
     base_q = [{"index": 0, "expected_file": "a.md", "found_rank": None, "text_match_at_1": False,
@@ -453,7 +442,7 @@ def test_changed_full_rank_movement_produces_one_row_even_with_found_rank_unchan
 
 
 def test_render_text_and_markdown_include_full_rank_columns():
-    dd = _load("eval_details_diff_r3_render", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_render", "eval/details_diff.py")
     rows = [{"index": 0, "expected_file": "a.md", "base_rank": None, "other_rank": None,
              "base_full_rank": 4, "other_full_rank": 20, "base_text_full_rank": 4,
              "other_text_full_rank": 20, "base_in_pool": True, "other_in_pool": True,
@@ -467,7 +456,7 @@ def test_render_text_and_markdown_include_full_rank_columns():
 # ---------- Round 3, Rule 3: passage reordering WITHIN the expected file ----------
 
 def test_classify_passage_reordered_within_expected_file():
-    dd = _load("eval_details_diff_r3_rule3", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule3", "eval/details_diff.py")
 
     base = {"found_rank": 1, "text_match_at_1": True, "expected_text_full_rank": 1,
             "pool": {"expected_in_pool": True, "expected_best_pool_rank": 1,
@@ -484,7 +473,7 @@ def test_classify_passage_reordered_within_expected_file():
 # ---------- Round 3, Rule 4: refuse mismatched query sets ----------
 
 def test_compare_raises_on_unequal_query_set_hashes():
-    dd = _load("eval_details_diff_r3_rule4a", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule4a", "eval/details_diff.py")
     base_details = {"cell": {"query_set_sha256": "aaa"}, "queries": []}
     other_details = {"cell": {"query_set_sha256": "bbb"}, "queries": []}
     with pytest.raises(ValueError) as exc_info:
@@ -493,7 +482,7 @@ def test_compare_raises_on_unequal_query_set_hashes():
 
 
 def test_compare_passes_on_equal_query_set_hashes():
-    dd = _load("eval_details_diff_r3_rule4b", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule4b", "eval/details_diff.py")
     base_details = {"cell": {"query_set_sha256": "same-hash", "models": {"embedder": "e"}, "mode": "live"},
                     "queries": [{"index": 0, "query": "q0", "expected_file": "a.md", "found_rank": 1,
                                  "text_match_at_1": True, "pool": None, "full_order": None}]}
@@ -507,7 +496,7 @@ def test_compare_passes_on_equal_query_set_hashes():
 def test_compare_raises_on_legacy_files_with_differing_query_at_index():
     """Neither file carries query_set_sha256 (pre-Gap-4) -- fall back to
     comparing the actual query text at each shared index."""
-    dd = _load("eval_details_diff_r3_rule4c", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r3_rule4c", "eval/details_diff.py")
     base_details = {"cell": {"models": {"embedder": "e"}, "mode": "live"}, "queries": [
         {"index": 0, "query": "alpha query", "expected_file": "a.md", "found_rank": 1,
          "text_match_at_1": True, "pool": None, "full_order": None}]}
@@ -523,7 +512,7 @@ def test_compare_raises_when_hashless_files_have_different_index_sets():
     """Round 4, Rule 3: a strict-subset query set must be refused even
     though every SHARED index's query string matches -- the old fallback
     silently ignored indices present on only one side."""
-    dd = _load("eval_details_diff_r4_rule3", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r4_rule3", "eval/details_diff.py")
     base_details = {"cell": {"models": {"embedder": "e"}, "mode": "live"}, "queries": [
         {"index": 0, "query": "q0"}, {"index": 1, "query": "q1"}, {"index": 2, "query": "q2"}]}
     other_details = {"cell": {"models": {"embedder": "e"}, "mode": "live"}, "queries": [
@@ -542,7 +531,7 @@ def test_build_detail_record_content_sha256_prefers_row_content_hash():
     raw_results row (sha256 of the normalized chunk text, computed once at
     ingest) -- build_detail_record must reuse it rather than re-hashing,
     truncated to the first 16 hex chars."""
-    ev = _load("eval_evaluate_r4_content_hash_a", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_r4_content_hash_a", "eval/evaluate.py")
     full_hash = "abc123def4567890" * 4
     raw_results = [{"doc_path": "c:/r/p/docs/a.md", "chunk_index": 0, "heading": "",
                     "text": "hello world", "content_hash": full_hash}]
@@ -559,7 +548,7 @@ def test_build_detail_record_content_sha256_prefers_row_content_hash():
 def test_build_detail_record_hashes_text_when_content_hash_missing():
     """The --daemon path's normalized rows carry no `content_hash` (never
     on the wire) -- fall back to hashing `text` at record time."""
-    ev = _load("eval_evaluate_r4_content_hash_b", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_r4_content_hash_b", "eval/evaluate.py")
     import hashlib
     raw_results = [{"doc_path": "c:/r/p/docs/a.md", "chunk_index": 0, "heading": "", "text": "hello world"}]
     reranked = [(0, 0.9)]
@@ -577,7 +566,7 @@ def test_build_detail_record_pool_rank_is_the_pre_rerank_pool_position():
     """Round 5, Rule 1: pool_rank is orig_idx + 1 -- the position the
     reranker's INPUT (the pool BEFORE reranking) held each candidate at,
     independent of where reranking later placed it."""
-    ev = _load("eval_evaluate_r5_pool_rank", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_r5_pool_rank", "eval/evaluate.py")
     raw_results = [{"doc_path": "c:/r/p/docs/a.md", "chunk_index": 0, "heading": "", "text": "alpha"},
                    {"doc_path": "c:/r/p/docs/b.md", "chunk_index": 0, "heading": "", "text": "beta"}]
     reranked = [(1, 0.9), (0, 0.5)]      # reranker promoted pool position 2 (b.md) to rank 1
@@ -599,7 +588,7 @@ def test_diff_records_treats_same_path_and_chunk_but_different_content_as_pool_d
     edit + re-index -- the reranker saw DIFFERENT text even though the
     positional identity looks unchanged. content_sha256 must break the
     false match."""
-    dd = _load("eval_details_diff_r4_rule1", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r4_rule1", "eval/details_diff.py")
     base_full_order = [_full_order_entry("a.md", 0, content_sha256="hash-before"),
                        _full_order_entry("b.md", 1, rank=2)]
     other_full_order = [_full_order_entry("a.md", 0, content_sha256="hash-AFTER-edit"),  # same path+chunk!
@@ -624,7 +613,7 @@ def test_diff_records_treats_full_order_missing_content_sha256_as_unrecorded():
     """A record whose full_order predates Round 4 (no content_sha256 at
     all) must not be silently treated as identical just because doc_path/
     chunk_index still line up."""
-    dd = _load("eval_details_diff_r4_rule1b", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r4_rule1b", "eval/details_diff.py")
     legacy_entry = {"rank": 1, "doc_path": "a.md", "chunk_index": 0, "rerank_score": 0.5,
                     "expected": True, "text_match": False}          # no content_sha256 key
     common_pool = {"size": 1, "expected_in_pool": True, "expected_best_pool_rank": 1,
@@ -646,7 +635,7 @@ def test_classify_escalates_to_full_rank_when_found_rank_ties():
     contains the file) must not silently fall through to POOL_RANK/OTHER --
     the FULL rank moving from 4 to 20 is exactly the regression --details
     exists to surface."""
-    dd = _load("eval_details_diff_r4_rule2", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r4_rule2", "eval/details_diff.py")
     common_pool = {"expected_in_pool": True, "expected_best_pool_rank": 1}
     base = {"found_rank": None, "expected_full_rank": 4, "pool": common_pool}
     other = {"found_rank": None, "expected_full_rank": 20, "pool": common_pool}
@@ -661,7 +650,7 @@ def test_classify_escalates_to_full_rank_when_found_rank_ties():
 def test_pool_identity_sorts_by_pool_rank_not_list_order():
     """pool_identity() must key off pool_rank (the reranker's INPUT order),
     not the order full_order entries happen to be listed in the JSON."""
-    dd = _load("eval_details_diff_r5_rule1_sort", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule1_sort", "eval/details_diff.py")
 
     record_a = {"full_order": [_full_order_entry("x.md", 0, pool_rank=2),
                                _full_order_entry("y.md", 1, pool_rank=1)]}
@@ -680,7 +669,7 @@ def test_pool_identity_sorts_by_pool_rank_not_list_order():
 
 
 def test_pool_identity_none_when_any_field_missing():
-    dd = _load("eval_details_diff_r5_rule1_none", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule1_none", "eval/details_diff.py")
     assert dd.pool_identity({"full_order": None}) is None
     no_pool_rank = {"full_order": [{"doc_path": "a.md", "chunk_index": 0, "content_sha256": "h"}]}
     assert dd.pool_identity(no_pool_rank) is None
@@ -693,7 +682,7 @@ def test_diff_records_treats_pool_order_swap_as_order_differs():
     the PRE-rerank input order -- two runs with the same candidate set in a
     different pool order are not the same pool. Must get a factual label
     and a reason distinct from a genuine set difference."""
-    dd = _load("eval_details_diff_r5_rule1_order", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule1_order", "eval/details_diff.py")
     base_full_order = [_full_order_entry("a.md", 0, pool_rank=1),
                        _full_order_entry("b.md", 1, rank=2, pool_rank=2)]
     other_full_order = [_full_order_entry("a.md", 0, pool_rank=2),      # same set...
@@ -715,7 +704,7 @@ def test_diff_records_treats_pool_order_swap_as_order_differs():
 
 
 def test_rank_movement_reports_window_full_and_text_full_deltas():
-    dd = _load("eval_details_diff_r5_rule2_movement", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule2_movement", "eval/details_diff.py")
     worse = {"found_rank": 1, "expected_full_rank": 1, "expected_text_full_rank": 1}
     better_side = {"found_rank": 2, "expected_full_rank": 2, "expected_text_full_rank": 2}
     assert dd.rank_movement(worse, better_side) == (1, 1, 1)     # other is worse on all three
@@ -727,7 +716,7 @@ def test_classify_cross_falls_back_to_full_rank_on_window_tie():
     """Round 5, Rule 2: classify_cross must use the SAME cascading
     window -> full rank fallback as classify() -- previously only the
     attributing path escalated to expected_full_rank on a found_rank tie."""
-    dd = _load("eval_details_diff_r5_rule2_cross", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule2_cross", "eval/details_diff.py")
     common_pool = {"expected_in_pool": True}
     base = {"found_rank": None, "expected_full_rank": 4, "pool": common_pool}
     other = {"found_rank": None, "expected_full_rank": 20, "pool": common_pool}
@@ -737,7 +726,7 @@ def test_classify_cross_falls_back_to_full_rank_on_window_tie():
 
 
 def test_same_query_names_the_first_differing_field():
-    dd = _load("eval_details_diff_r5_rule3_field", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule3_field", "eval/details_diff.py")
     base = {"query": "q0", "expected_file": "a.md", "expected_text_contains": "x"}
     other = {"query": "q0", "expected_file": "b.md", "expected_text_contains": "x"}
 
@@ -754,7 +743,7 @@ def test_compare_raises_naming_field_when_query_matches_but_expected_file_differ
     text -- two records that ask the same question but score against a
     different expected_file must also be refused, with the differing field
     named."""
-    dd = _load("eval_details_diff_r5_rule3_compare", "eval/details_diff.py")
+    dd = load_script("eval_details_diff_r5_rule3_compare", "eval/details_diff.py")
     base_details = {"cell": {"models": {"embedder": "e"}, "mode": "live"}, "queries": [
         {"index": 0, "query": "q0", "expected_file": "a.md", "expected_text_contains": "x"}]}
     other_details = {"cell": {"models": {"embedder": "e"}, "mode": "live"}, "queries": [
@@ -769,7 +758,7 @@ def test_compare_raises_naming_field_when_query_matches_but_expected_file_differ
 # ---------- 4. --details writer round-trips ----------
 
 def test_write_details_file_round_trips(tmp_path):
-    ev = _load("eval_evaluate_details_4", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_4", "eval/evaluate.py")
 
     records = [
         {"index": 0, "query": "q0", "expected_file": "a.md", "expected_text_contains": "",
@@ -797,7 +786,7 @@ def test_build_cell_provenance_pure_fields(tmp_path):
     """The deterministic fields: derived only from `config`, the .info dicts
     the harness already builds, and the caller-supplied paths -- no new
     Embedder/Reranker attributes."""
-    ev = _load("eval_evaluate_details_gap4a", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_gap4a", "eval/evaluate.py")
     import hashlib
 
     query_set = tmp_path / "test_queries.json"
@@ -811,7 +800,7 @@ def test_build_cell_provenance_pure_fields(tmp_path):
     results = {"mode": "live"}
     repo_root = ev.EVAL_DIR.parent
 
-    prov = ev.build_cell_provenance(config, results, embedder_info, reranker_info,
+    prov = ev.build_cell_provenance(config, embedder_info, reranker_info,
                                     query_set, "manifest.json", repo_root, "eval/evaluate.py")
 
     assert prov["harness"] == "eval/evaluate.py"
@@ -829,9 +818,9 @@ def test_build_cell_provenance_pure_fields(tmp_path):
 
 
 def test_build_cell_provenance_defaults_when_nothing_is_available():
-    ev = _load("eval_evaluate_details_gap4b", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_gap4b", "eval/evaluate.py")
 
-    prov = ev.build_cell_provenance({"embedder": {}}, {}, {}, {}, None, None,
+    prov = ev.build_cell_provenance({"embedder": {}}, {}, {}, None, None,
                                     ev.EVAL_DIR.parent, "eval/evaluate.py")
 
     assert prov["embedder_encoding"] == "legacy"       # no "encoding" key -> legacy contract
@@ -843,7 +832,7 @@ def test_build_cell_provenance_defaults_when_nothing_is_available():
 
 
 def test_write_details_file_merges_provenance_into_cell(tmp_path):
-    ev = _load("eval_evaluate_details_gap4c", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_gap4c", "eval/evaluate.py")
 
     results = {"params": {"chunk_size": 256}, "models": {"embedder": "e"}, "mode": "live"}
     provenance = {"commit": "deadbeef", "harness": "eval/evaluate.py", "packages": {"torch": "2.0"}}
@@ -861,7 +850,7 @@ def test_write_details_file_merges_provenance_into_cell(tmp_path):
 # ---------- bonus: --daemon mode routes through the same judgement, pool always null ----------
 
 def test_evaluate_via_daemon_populates_details_with_null_pool():
-    ev = _load("eval_evaluate_details_5", "eval/evaluate.py")
+    ev = load_script("eval_evaluate_details_5", "eval/evaluate.py")
 
     class C:
         def post(self, path, json=None):

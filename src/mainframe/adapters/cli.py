@@ -11,13 +11,12 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
-from xml.sax.saxutils import escape
-
-import httpx
 
 from mainframe.config import load_config
+from mainframe.distill import MODELS
 from mainframe.memory.capture import KINDS
-from mainframe.service.discovery import LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, lock_path, probe, read_discovery
+from mainframe.service.discovery import (LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, auth_headers, base_url, lock_path,
+                                         probe, read_discovery)
 
 DOWN_EXIT = 2
 DOWN_WAIT_SECONDS = 30          # fallback only: service.shutdown_timeout_seconds is the real bound
@@ -36,6 +35,7 @@ START_POLL_SECONDS = 1.0
 LOG_WAIT_SECONDS = 5.0      # a handoff takes moments; anything longer is another holder
 LOG_POLL_SECONDS = 0.25
 SERVE_ARGV = ["-m", "mainframe.adapters.cli", "serve"]   # what the logon task and the detached fallback run
+TASK_ARGUMENTS = " ".join(SERVE_ARGV)
 ONCE_ARGV = SERVE_ARGV + ["--once"]                      # one daemon process, no restarts: what `serve` supervises
 RESTART_DELAYS = (1, 2, 4, 8, 16)   # seconds before each successive restart of a dead daemon; then give up
 STABLE_SECONDS = 60                 # a daemon that served this long had started: its death earns a fresh budget
@@ -55,14 +55,13 @@ class DaemonClient:
         self.config = config
         self._http = http
         self.info = read_discovery(config)
-        self.base_url = f"http://127.0.0.1:{self.info['port']}" if self.info else None
+        self.base_url = base_url(self.info) if self.info else None
 
     @property
     def http(self):
         if self._http is None:
             import httpx
-            tok = self.config["service"].get("token")
-            self._http = httpx.Client(timeout=600, headers={"Authorization": f"Bearer {tok}"} if tok else {})
+            self._http = httpx.Client(timeout=600, headers=auth_headers(self.config))
         return self._http
 
     def alive(self) -> bool:
@@ -79,9 +78,6 @@ class DaemonClient:
         r = self.http.post(self.base_url + path, json=json)
         r.raise_for_status()
         return r.json()
-
-
-TASK_ARGUMENTS = "-m mainframe.adapters.cli serve"
 
 
 def task_interpreter() -> str:
@@ -104,6 +100,7 @@ def task_report(interpreter: str) -> list:
 
 
 def task_xml(config: dict) -> str:
+    from xml.sax.saxutils import escape     # it loads urllib.request, which `mainframe hook` never needs
     exe = escape(task_interpreter())
     wd = escape(config["paths"]["mainframe_dir"])
     # The task fires at, and runs as, the logon of the user who registers it.
@@ -189,6 +186,7 @@ def _call(fn) -> int:
     failures are reported as "could not reach the daemon" — anything else
     (a bug in handling an otherwise-successful response, say) surfaces with
     its own message instead of being mislabeled as connectivity."""
+    import httpx        # not at the top: `mainframe hook` shares this module and never speaks HTTP
     try:
         fn()
     except (httpx.TransportError, ConnectionError) as e:
@@ -332,7 +330,7 @@ def serve_child() -> int:
         return 0
 
 
-def start_daemon(config, runner, spawn, http=None, timeout=START_WAIT_SECONDS) -> int:
+def start_daemon(config, runner, spawn, http, timeout=START_WAIT_SECONDS) -> int:
     """Make a daemon exist AND answer, or say why one does not.
 
     Prefers the logon task, so that a manual start runs what logon runs. When no
@@ -538,8 +536,8 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
     dr.add_argument("--out", required=True, help="new directory outside Git; it will hold session text")
     dr.add_argument("--runs", type=int, default=1, help="independent runs per transcript (default 1)")
     dr.add_argument("--first", type=int, default=0, help="only the first N summaries (default: all)")
-    dr.add_argument("--extract-model", default="haiku")
-    dr.add_argument("--audit-model", default="sonnet")
+    dr.add_argument("--extract-model", default=MODELS[0])
+    dr.add_argument("--audit-model", default=MODELS[1])
     de = dsub.add_parser("export", help="copy one shadow session's committed record, and nothing a step "
                                         "left uncommitted, into a new directory outside Git, for scoring")
     de.add_argument("session", help="the session id")
@@ -553,13 +551,8 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
         from mainframe.distill import session as distill_session
         config = config or load_config()
         try:
-            until = None
-            if args.until is not None:
-                until = datetime.fromisoformat(args.until)
-                if until.tzinfo is None:
-                    raise ValueError("--until needs its zone: a UTC time such as 2026-12-31T23:59:59Z")
-            d = distill_session.export(Path(config["paths"]["mainframe_dir"]) / "distill" / "sessions",
-                                       args.session, args.out, until=until)
+            until = None if args.until is None else datetime.fromisoformat(args.until)
+            d = distill_session.export(distill_session.sessions_root(config), args.session, args.out, until=until)
         except (ValueError, OSError) as e:
             print(f"mainframe: export refused ({e})", file=sys.stderr)
             return 1
@@ -668,8 +661,7 @@ def main(argv=None, config=None, http=None, runner=None, spawn=None) -> int:
             return 1
         return _call(lambda: _emit(client.post("/capture", json={
             "content": text, "title": args.title or Path(args.file).stem,
-            "project": args.project, "session_id": args.session_id, "kind": args.kind,
-            "captured_by": "cli"})))
+            "project": args.project, "session_id": args.session_id, "kind": args.kind})))
     return 0
 
 

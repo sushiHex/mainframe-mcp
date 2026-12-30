@@ -175,10 +175,12 @@ def read_summaries(path, cursor: Cursor = Cursor()) -> tuple[list[Summary], Curs
     return [s for s, _ in pairs], final
 
 
-def checkpoints(path, cursor: Cursor = Cursor()) -> tuple[list[tuple[Summary, Cursor]], Cursor]:
+def checkpoints(path, cursor: Cursor = Cursor(), limit: int | None = None
+                ) -> tuple[list[tuple[Summary, Cursor]], Cursor]:
     """As `read_summaries`, with each summary paired with the cursor just past
     its own record: the point to resume from once that summary, and nothing
-    after it, has been applied. `path` may be an open binary file."""
+    after it, has been applied. Reading stops at the `limit`th summary, if
+    given. `path` may be an open binary file."""
     found, ends, seen, offset = [], [], set(cursor.seen), cursor.offset
     # The first and the last 4 KiB of what has been consumed, kept as the pass
     # reads: a checkpoint fingerprints the bytes its summary was read from,
@@ -214,4 +216,6 @@ def checkpoints(path, cursor: Cursor = Cursor()) -> tuple[list[tuple[Summary, Cu
                 seen.add(uuid)
                 found.append(Summary(uuid, str(rec.get("timestamp") or ""), text))
                 ends.append(Cursor(offset, _hash(head), _hash(tail), frozenset(seen)))
+                if len(ends) == limit:
+                    break
         return list(zip(found, ends)), Cursor(offset, _hash(head), _hash(tail), frozenset(seen))

@@ -6,14 +6,7 @@ from datetime import date
 import pytest
 
 from mainframe.distill import budget
-
-
-class Clock:
-    def __init__(self, day):
-        self.day = day
-
-    def __call__(self):
-        return self.day
+from v2.fakes import Clock
 
 
 def make(tmp_path, limit=4, day=date(2026, 12, 17)):

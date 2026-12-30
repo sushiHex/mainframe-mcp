@@ -4,10 +4,8 @@ Pure with respect to the store: the caller batches DocRows into
 `Store.upsert_batch`. A file that fails ANY stage returns DocFailure and the
 caller leaves it out of the batch (its previous rows survive). A file that
 vanishes before its first read is a distinct outcome so the pipeline can remove
-old rows; a device-level embed failure also propagates rather than being
-reported as a document failure — and so does `EmbedderUnavailable`: the
-`embed` callable's way of saying the model itself could not be resolved at
-all, which is never one document's fault either."""
+old rows. An embed failure that is the device's or the model registry's, never
+one document's, propagates."""
 
 import logging
 from dataclasses import dataclass
@@ -16,7 +14,7 @@ from pathlib import Path
 
 from mainframe.core.chunker import chunk_markdown
 from mainframe.core.classify import CAPTURE_LANE, classify_source_type, declared_kind
-from mainframe.core.device import is_device_failure
+from mainframe.core.device import ModelUnavailable, is_device_failure
 from mainframe.core.hashing import content_hash, file_hash
 from mainframe.core.paths import chunk_key, doc_id
 from mainframe.core.secrets import scrub_secrets
@@ -46,14 +44,6 @@ class DocRows:
 class DocFailure:
     doc_path: str
     error: str
-
-
-class EmbedderUnavailable(Exception):
-    """Raised by the `embed` callable, never by a model call itself: the
-    registry could not resolve a model to run at all (load failure, or a
-    reload after a device fault that itself failed to load). That is a
-    whole-run problem, not this document's — it must propagate exactly like
-    a device fault does, not become a `DocFailure`."""
 
 
 class _Unchanged:
@@ -103,7 +93,7 @@ def chunk_document(lf: LaneFile, text: str, chunk_cfg: dict) -> tuple[list, str]
 
 
 def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | None = None,
-                     contextualizer=None, now: str | None = None):
+                     contextualizer=None):
     try:
         text = Path(lf.path).read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -136,27 +126,19 @@ def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | Non
                 c.text = f"{scrub_secrets(cx)}\n\n{c.text}"
     try:
         embeddings = embed([c.text for c in chunks])
-    except EmbedderUnavailable:
-        # The registry never resolved a model at all for this call — not this
-        # document's problem, any more than a device fault is. Propagate
-        # exactly like one, same as the branch below.
-        raise
     except Exception as e:
         # A DocFailure says "THIS document is bad", and the caller acts on that
-        # by leaving it out of the batch and carrying on. A dead CUDA context is
-        # not that: swallowing it here meant the fault never reached
-        # `Models.invoke`, nothing reloaded, and the job SUCCEEDED with every
-        # file in the batch marked failed — so the self-healing this branch
-        # advertises could not fire on the index path at all. Let the device
-        # speak for itself; the registry decides what to do about it.
-        if is_device_failure(e):
+        # by leaving it out of the batch and carrying on. A dead CUDA context,
+        # or a model that would not load, is not that: swallowing it here meant
+        # the job SUCCEEDED with every file in the batch marked failed.
+        if isinstance(e, ModelUnavailable) or is_device_failure(e):
             raise
         return DocFailure(lf.path, f"embed: {e}")
     try:
         authored_at = datetime.fromtimestamp(Path(lf.path).stat().st_mtime).isoformat()
     except OSError:
         authored_at = ""
-    indexed_at = now or datetime.now().isoformat()
+    indexed_at = datetime.now().isoformat()
     source_type = classify_source_type(lf.lane, lf.path, kind)
     rows = [{
         "chunk_key": chunk_key(did, c.chunk_index), "doc_id": did, "doc_path": lf.path,

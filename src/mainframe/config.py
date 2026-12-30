@@ -212,20 +212,6 @@ def load_preset(name: str) -> dict:
     return config
 
 
-def list_presets() -> list[dict]:
-    if not PRESETS_DIR.exists():
-        return []
-    out = []
-    for p in sorted(PRESETS_DIR.glob("*.json")):
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        out.append({"name": p.stem, "description": data.get("_name", ""),
-                    "vram": data.get("_vram", "unknown")})
-    return out
-
-
 def load_config(config_path: Path | None = None) -> dict:
     """explicit path > MAINFRAME_CONFIG > ~/.claude/mainframe/config.json; then
     MAINFRAME_PRESET as the base; env overrides applied last; paths expanded."""
@@ -243,16 +229,12 @@ def load_config(config_path: Path | None = None) -> dict:
             raise ConfigError(f"config {config_path} must be a JSON object, got {type(data).__name__}")
         _deep_merge(config, data, source=str(config_path))
         logger.info(f"Loaded config from {config_path}")
+    env: dict = {}
     for env_key, (section, key, cast) in _ENV_OVERRIDES.items():
         val = os.environ.get(env_key)
         if val is not None:
-            cast_value = cast(val)
-            target = config.setdefault(section, {})
-            if section == "embedder" and key == "model":
-                _reset_contract_for_model_change(target, {"model": cast_value})
-            if section == "reranker" and key == "model":
-                _reset_reranker_revision_for_model_change(target, {"model": cast_value})
-            target[key] = cast_value
+            env.setdefault(section, {})[key] = cast(val)
+    _deep_merge(config, env)
     for k, v in config.get("paths", {}).items():
         if isinstance(v, str):  # include_projects/exclude_projects are glob lists, not paths
             config["paths"][k] = str(Path(v).expanduser())

@@ -1,19 +1,14 @@
 """Finding compaction summaries in Claude Code transcripts: only allowlisted
 projects are opened, only the main thread counts, and only complete records
 are consumed, so an append in progress is read on the next pass."""
-import json
 import os
-import sys
 import tracemalloc
 from pathlib import Path
 
 import pytest
 
 from mainframe.distill import source
-
-
-def rec(**fields):
-    return json.dumps(fields, separators=(",", ":"))                 # compact, as Claude Code writes it
+from v2.helpers import link_dir, rec
 
 
 def summary(uuid, text, **top):
@@ -246,14 +241,7 @@ def test_a_linked_project_directory_is_not_followed(tmp_path):
     projects = tmp_path / "projects"
     projects.mkdir()
     link = projects / "C--repos-a"
-    try:
-        if sys.platform == "win32":
-            import _winapi
-            _winapi.CreateJunction(str(target), str(link))
-        else:
-            link.symlink_to(target, target_is_directory=True)
-    except OSError as e:
-        pytest.skip(f"cannot create a link here: {e}")
+    link_dir(target, link)
     assert source.transcripts(projects, {"a": "C:/repos/a"}) == {"a": []}
 
 

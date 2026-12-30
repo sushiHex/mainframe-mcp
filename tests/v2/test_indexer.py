@@ -1,6 +1,6 @@
-from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, EmbedderUnavailable, LaneFile, prepare_document
+from mainframe.core.device import ModelUnavailable
+from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, DocRows, LaneFile, prepare_document
 from mainframe.core.paths import canonical, doc_id, chunk_key
-from mainframe.core.indexer import DocRows
 from v2.helpers import write_md
 
 CHUNK = {"chunk_size": 256, "overlap_ratio": 0.35}
@@ -13,12 +13,12 @@ def test_rows_carry_identity_and_classification(tmp_path, fake_embedder):
                  "# A\n\nfirst section text with enough words to stand alone here.\n\n"
                  "## B\n\nsecond section text with enough words to stand alone too.\n")
     lf = LaneFile(path=canonical(p), lane="knowledge", project="proj")
-    d = prepare_document(lf, CHUNK, fake_embedder.embed, now="2026-01-01T00:00:00")
+    d = prepare_document(lf, CHUNK, fake_embedder.embed)
     assert isinstance(d, DocRows) and d.doc_id == doc_id(lf.path) and len(d.rows) == 2
     r = d.rows[1]
     assert r["chunk_key"] == chunk_key(d.doc_id, 1) and r["chunk_index"] == 1
     assert r["lane"] == "knowledge" and r["source_type"] == "docs" and r["project"] == "proj"
-    assert len(r["vector"]) == 64 and r["indexed_at"] == "2026-01-01T00:00:00"
+    assert len(r["vector"]) == 64 and r["indexed_at"]
     assert r["file_hash"] == d.rows[0]["file_hash"] and r["authored_at"]
 
 
@@ -36,7 +36,7 @@ def test_a_device_failure_propagates_but_an_ordinary_one_becomes_a_docfailure(tm
         def __init__(self, exc):
             self.exc = exc
 
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             raise self.exc
 
     with pytest.raises(RuntimeError, match="CUDA error"):
@@ -46,21 +46,20 @@ def test_a_device_failure_propagates_but_an_ordinary_one_becomes_a_docfailure(tm
     assert isinstance(ordinary, DocFailure) and "embed: token id out of range" in ordinary.error
 
 
-def test_embedder_unavailable_propagates_unlike_an_ordinary_failure(tmp_path, fake_embedder):
-    """`EmbedderUnavailable` is the `embed` callable's own way of saying the
-    model was never resolved at all (see `core/pipeline.py`'s `embed`
-    closure) — it must propagate exactly like a device fault, never becoming
-    a `DocFailure`, even though its message matches no CUDA/driver pattern
-    `is_device_failure` would recognize."""
+def test_an_unavailable_model_propagates_unlike_an_ordinary_failure(tmp_path, fake_embedder):
+    """`ModelUnavailable` is the registry saying there was no model to run: it
+    must propagate exactly like a device fault, never becoming a `DocFailure`,
+    even though its message matches no CUDA/driver pattern `is_device_failure`
+    would recognize."""
     import pytest
 
     p = write_md(tmp_path / "a.md", "# A\n\nbody text here.\n")
     lf = LaneFile(path=canonical(p), lane="knowledge", project="x")
 
     def unavailable(texts):
-        raise EmbedderUnavailable("embedder unavailable: no weights on disk; retry in 900s")
+        raise ModelUnavailable("embedder unavailable: no weights on disk; retry in 900s")
 
-    with pytest.raises(EmbedderUnavailable, match="no weights on disk"):
+    with pytest.raises(ModelUnavailable, match="no weights on disk"):
         prepare_document(lf, CHUNK, unavailable)
 
 

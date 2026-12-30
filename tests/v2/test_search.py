@@ -6,7 +6,7 @@ from mainframe.core.hashing import file_hash
 from mainframe.core.indexer import LaneFile, prepare_document
 from mainframe.core.paths import canonical
 from mainframe.core.search import MAX_RESULTS, SearchService, line_span
-from v2.helpers import write_md
+from v2.helpers import searchable_doc, write_md
 
 CHUNK = {"chunk_size": 256, "overlap_ratio": 0.35}
 
@@ -43,7 +43,7 @@ def test_concise_shape_and_line_spans(cfg, store, fake_embedder, fake_reranker, 
 
 
 def test_detailed_shape(cfg, store, fake_embedder, fake_reranker, tmp_path):
-    p = write_md(tmp_path / "repos" / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    p = searchable_doc(cfg)
     _index(store, fake_embedder, [LaneFile(canonical(p), "knowledge", "p")])
     r = _svc(cfg, store, fake_embedder, fake_reranker).search("qwen3", response_format="detailed")["results"][0]
     for k in ("text", "truncated", "char_start", "char_end", "score", "source_type", "project", "file", "rerank_score", "snippet"):
@@ -52,7 +52,7 @@ def test_detailed_shape(cfg, store, fake_embedder, fake_reranker, tmp_path):
 
 
 def test_line_spans_absent_when_file_changed(cfg, store, fake_embedder, fake_reranker, tmp_path):
-    p = write_md(tmp_path / "repos" / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    p = searchable_doc(cfg)
     _index(store, fake_embedder, [LaneFile(canonical(p), "knowledge", "p")])
     p.write_text("# T\n\nsomething else entirely now.\n", encoding="utf-8")
     r = _svc(cfg, store, fake_embedder, fake_reranker).search("qwen3")["results"][0]
@@ -134,7 +134,7 @@ def test_empty_guidance_and_raw_scores_have_no_rank_threshold(
     assert out["results"] == [] and out["reranked"] is False
     assert "include_sessions" in out["guidance"]
     assert set(out) == {"results", "reranked", "guidance"}
-    p = write_md(tmp_path / "repos" / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    p = searchable_doc(cfg)
     _index(store, fake_embedder, [LaneFile(canonical(p), "knowledge", "p")])
     out = svc.search("qwen3")
     assert out["reranked"] is True and "guidance" not in out
@@ -171,7 +171,7 @@ def test_reranked_comes_from_the_same_invoke_as_the_ranking(cfg, store, fake_emb
     observe a reload between the two calls and report a state that didn't
     actually produce the ordering. `reranked` must be read off the SAME
     invocation that produced the ordering."""
-    p = write_md(tmp_path / "repos" / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    p = searchable_doc(cfg)
     _index(store, fake_embedder, [LaneFile(canonical(p), "knowledge", "p")])
 
     class CountingModels:

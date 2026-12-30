@@ -10,24 +10,14 @@ import pytest
 from starlette.testclient import TestClient
 
 from mainframe.app import Mainframe
+from mainframe.core.device import ModelUnavailable
 from mainframe.service import daemon as dmod
 from mainframe.service.daemon import LOCK_HELD_EXIT, Daemon, read_discovery, write_discovery
 from mainframe.service.events import EventStore
 from mainframe.service.mutations import QueueStopped
 from v2.conftest import held
-from v2.fakes import fake_models
-from v2.helpers import write_md
-from v2.test_distill_worker import projects_dir  # noqa: F401 (a fixture)
-
-# MCPServer's transport security rejects a portless Host header, and httpx
-# normalizes away a default-port URL's port — so the base_url carries an
-# explicit (fictitious) port, exactly as tests/v2/test_mcp_server.py does.
-BASE = "http://127.0.0.1:8420"
-
-
-def _daemon(cfg, store, tmp_path):
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
-    return Daemon(cfg, app=app)
+from v2.fakes import fake_app, fake_daemon, fake_models
+from v2.helpers import BASE, searchable_doc, wait_for
 
 
 def _raises(exc):
@@ -41,9 +31,9 @@ def test_healthz_never_touches_models(cfg, store, tmp_path, monkeypatch):
     """Structural, not timing-based: /healthz must answer even if resolving a
     model would explode. The initial rescan then fails on the same call, which
     proves it ran and that its failure never reached /healthz."""
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
-    d = _daemon(cfg, store, tmp_path)
-    monkeypatch.setattr(type(d.app.models), "_get", _raises(RuntimeError("touched")))
+    searchable_doc(cfg)
+    d = fake_daemon(cfg, store, tmp_path)
+    monkeypatch.setattr(type(d.app.models), "_get", _raises(ModelUnavailable("touched")))
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         r = c.get("/healthz")
         assert r.status_code == 200
@@ -56,8 +46,8 @@ def test_healthz_never_touches_models(cfg, store, tmp_path, monkeypatch):
 
 
 def test_initial_rescan_indexes_the_lanes(cfg, store, tmp_path):
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
-    d = _daemon(cfg, store, tmp_path)
+    searchable_doc(cfg)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         d.mutations.run("drain", lambda: None, timeout=10)          # initial rescan already queued
         assert c.get("/status").json()["index"]["rows"] == 1
@@ -78,8 +68,8 @@ def test_healthz_reports_readiness_distinct_from_liveness(cfg, store, tmp_path):
     """`ok` says the daemon answers; `readiness` says whether a search would be
     served by resident models. With prewarm off they differ until the first
     search — and /healthz still never loads anything to say so."""
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
-    d = _daemon(cfg, store, tmp_path)
+    searchable_doc(cfg)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         h = c.get("/healthz").json()
         assert h["ok"] is True and h["readiness"]["state"] == "idle"
@@ -91,12 +81,10 @@ def test_healthz_reports_readiness_distinct_from_liveness(cfg, store, tmp_path):
 
 def test_prewarm_warms_up_after_the_initial_rescan(cfg, store, tmp_path):
     cfg["service"]["prewarm"] = True
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
-    d = _daemon(cfg, store, tmp_path)
+    searchable_doc(cfg)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
-        deadline = time.monotonic() + 10
-        while c.get("/healthz").json()["readiness"]["state"] == "warming" and time.monotonic() < deadline:
-            time.sleep(0.05)
+        wait_for(lambda: c.get("/healthz").json()["readiness"]["state"] != "warming", 10)
         assert c.get("/healthz").json()["readiness"] == {"state": "ready", "reason": None}
         kinds = [e["kind"] for e in c.get("/events?n=50").json()]
         assert "daemon.warm_up" in kinds and kinds.index("daemon.warm_up") < kinds.index("index.rescan")
@@ -106,7 +94,7 @@ def test_captured_by_is_provenance_not_caller_input(cfg, store, tmp_path):
     """`setdefault` let a REST caller's own `captured_by` survive into
     `events.emit`, which stores it verbatim and `/events` hands back — the
     capture FILE was scrubbed, the event was not. The surface decides."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         info = c.post("/capture", json={"content": "## Summary\nx", "title": "t", "project": "p",
                                         "captured_by": "sk_live_" + "a" * 24}).json()
@@ -117,7 +105,7 @@ def test_captured_by_is_provenance_not_caller_input(cfg, store, tmp_path):
 
 
 def test_rest_capture_with_kind_decision_writes_type_decision(cfg, store, tmp_path):
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         info = c.post("/capture", json={"content": "## Summary\nx", "title": "t", "project": "p",
                                         "kind": "decision"}).json()
@@ -127,7 +115,7 @@ def test_rest_capture_with_kind_decision_writes_type_decision(cfg, store, tmp_pa
 def test_captured_by_is_scrubbed_on_every_surface(cfg, store, tmp_path):
     """Belt and braces behind the REST overwrite: `capture()` scrubs the value
     once, so the file and the event can never disagree about it."""
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+    app = fake_app(cfg, store, tmp_path)
     app.capture("body", "t", project="p", captured_by="hook sk_live_" + "a" * 24)
     detail = app.events.recent(1, kind="capture.written")[0]["detail"]
     assert "sk_live_" not in detail["captured_by"] and detail["captured_by"].startswith("hook ")
@@ -137,7 +125,7 @@ def test_host_header_must_be_loopback(cfg, store, tmp_path):
     """MCPServer guards its own sub-apps, but /search, /capture, /jobs,
     /events and /shutdown are registered on the parent — with the default
     token=None a rebound DNS name reached /shutdown."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         assert c.get("/healthz").status_code == 200                       # 127.0.0.1:8420
         assert c.get("/healthz", headers={"Host": "localhost:7433"}).status_code == 200
@@ -151,7 +139,7 @@ def test_host_header_must_be_loopback(cfg, store, tmp_path):
 
 def test_cross_origin_browser_requests_cannot_mutate(cfg, store, tmp_path, monkeypatch):
     """A simple browser POST keeps a valid loopback Host and needs no preflight."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     stopped = []
     monkeypatch.setattr(d, "stop", lambda: stopped.append(True) or True)
     origins = ("https://example.com", "null", "http://127.0.0.1:8421",
@@ -172,7 +160,7 @@ def test_cross_origin_browser_requests_cannot_mutate(cfg, store, tmp_path, monke
 
 
 def test_same_origin_and_native_clients_remain_supported(cfg, store, tmp_path):
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         for headers in ({}, {"Origin": BASE},
                         {"Host": "localhost:80", "Origin": "http://localhost"}):
@@ -183,7 +171,7 @@ def test_same_origin_and_native_clients_remain_supported(cfg, store, tmp_path):
 
 def test_events_n_is_clamped(cfg, store, tmp_path):
     """`int(-1)` reached SQLite's `LIMIT -1`, which means unlimited."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         for i in range(5):
             d.app.events.emit("test.event", i=i)
@@ -197,8 +185,8 @@ def test_events_n_is_clamped(cfg, store, tmp_path):
 def test_status_never_installs_a_doc_count(cfg, store, tmp_path):
     """`status()` runs on a reader thread; assigning `pipeline.doc_count` there
     could overwrite a newer count the writer thread had just set."""
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
+    app = fake_app(cfg, store, tmp_path)
+    searchable_doc(cfg)
     assert app.status()["index"]["docs"] == 0
     assert app.pipeline.doc_count is None, "a reader must not install the writer's value"
 
@@ -215,7 +203,7 @@ def test_status_never_installs_a_doc_count(cfg, store, tmp_path):
 
 
 def test_shutdown_reports_whether_a_server_will_actually_stop(cfg, store, tmp_path):
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         assert c.post("/shutdown").json() == {"stopping": False}
 
@@ -232,7 +220,7 @@ def test_the_queue_stays_attached_and_rejects_after_shutdown(cfg, store, tmp_pat
     shutdown would run INLINE on a foreign thread — the exact opposite of the
     single-writer guarantee `submit` documents. The queue stays attached and
     rejects instead, and `status` still reports an idle queue."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d):
         with TestClient(d.build(), base_url=BASE):
             pass
@@ -253,7 +241,7 @@ def test_rest_never_raises_across_the_transport(cfg, store, tmp_path, monkeypatc
     JSON response and THEN re-raises so the server logs it (uvicorn does), and
     the wire response is what a client sees.
     """
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE, raise_server_exceptions=False) as c:
         d.mutations.run("drain", lambda: None, timeout=10)
         monkeypatch.setattr(d.app, "search", _raises(RuntimeError("embedder unavailable: boom; retry in 9s")))
@@ -285,7 +273,7 @@ def test_search_bad_response_format_is_400(cfg, store, tmp_path):
     """SearchService raises ValueError for an unknown response_format; the
     REST handler must turn that into the same 400 {error, guidance} shape as
     a TypeError, not let it surface as a 500."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         d.mutations.run("drain", lambda: None, timeout=10)
         r = c.post("/search", json={"query": "x", "response_format": "bogus"})
@@ -297,8 +285,8 @@ def test_search_bad_response_format_is_400(cfg, store, tmp_path):
 def test_jobs_index_reconciles_and_rescan_takes_a_project(cfg, store, tmp_path):
     """`index` needs paths, which a REST caller does not have — over REST it
     means "reconcile", exactly like the MCP `maintain` tool."""
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
-    d = _daemon(cfg, store, tmp_path)
+    searchable_doc(cfg)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         d.mutations.run("drain", lambda: None, timeout=10)
         r = c.post("/jobs/index")
@@ -314,7 +302,7 @@ def test_jobs_index_reconciles_and_rescan_takes_a_project(cfg, store, tmp_path):
 
 
 def test_jobs_return_503_while_stopping(cfg, store, tmp_path):
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         assert d.mutations.stop(timeout=5) is True
         r = c.post("/jobs/rescan")
@@ -334,7 +322,7 @@ def test_shutdown_never_frees_the_lock_while_the_writer_lives(cfg, store, tmp_pa
     """
     monkeypatch.setattr(dmod, "SLOW_STOP_WARN_SECONDS", 0.05)
     cfg["service"]["shutdown_timeout_seconds"] = 0.2
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     d._components()
     d.mutations.start()
     write_discovery(cfg, 1234, d.nonce)
@@ -381,7 +369,7 @@ def test_release_holds_the_lock_even_when_stop_raises(cfg, store, tmp_path, monk
     a no-op that would prove nothing."""
     monkeypatch.setattr(dmod, "SLOW_STOP_WARN_SECONDS", 0.05)
     cfg["service"]["shutdown_timeout_seconds"] = "not-a-number"
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     d._components()
     d.mutations.start()
     running, unblock = threading.Event(), threading.Event()
@@ -422,7 +410,7 @@ def test_release_holds_the_lock_even_when_stop_raises(cfg, store, tmp_path, monk
 
 
 def test_discovery_roundtrip_and_bind_order(cfg, store, tmp_path):
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     assert read_discovery(cfg) is None
     with held(d):
         d.port = 0
@@ -436,14 +424,14 @@ def test_discovery_roundtrip_and_bind_order(cfg, store, tmp_path):
 
 def test_stop_keeps_a_foreign_discovery(cfg, store, tmp_path):
     """A straggler must never unpublish a newer instance's daemon.json."""
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d):
         write_discovery(cfg, 1, "someone-else")
         with TestClient(d.build(), base_url=BASE):
             pass
         assert read_discovery(cfg)["nonce"] == "someone-else"
 
-    later = _daemon(cfg, store, tmp_path)
+    later = fake_daemon(cfg, store, tmp_path)
     with held(later):
         later.port = 0
         sock = later.bind()
@@ -456,7 +444,7 @@ def test_stop_keeps_a_foreign_discovery(cfg, store, tmp_path):
 def test_serve_failure_after_bind_removes_discovery(cfg, store, tmp_path, monkeypatch):
     """Discovery is published between bind() and the lifespan; if the launch
     dies in that window it must not survive with our nonce and a dead port."""
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
+    app = fake_app(cfg, store, tmp_path)
     monkeypatch.setattr(Daemon, "_configure_process", lambda self: None)   # no env/logging side effects here
     monkeypatch.setattr(Daemon, "build", _raises(RuntimeError("boom")))
     d = Daemon(cfg, app=app, port=0)
@@ -469,7 +457,7 @@ def test_serve_failure_after_bind_removes_discovery(cfg, store, tmp_path, monkey
 
 
 def test_second_instance_cannot_take_the_lock(cfg, store, tmp_path):
-    a = _daemon(cfg, store, tmp_path)
+    a = fake_daemon(cfg, store, tmp_path)
     assert a.acquire()
     b = Daemon(cfg, app=a.app)
     assert b.acquire() is False
@@ -480,7 +468,7 @@ def test_second_instance_cannot_take_the_lock(cfg, store, tmp_path):
 
 def test_lock_holds_across_processes(cfg, store, tmp_path):
     import subprocess, sys, textwrap
-    a = _daemon(cfg, store, tmp_path)
+    a = fake_daemon(cfg, store, tmp_path)
     with held(a):
         code = textwrap.dedent(f"""
             from filelock import FileLock, Timeout
@@ -495,7 +483,7 @@ def test_lock_holds_across_processes(cfg, store, tmp_path):
 
 def test_token_middleware_covers_rest_and_mcp(cfg, store, tmp_path):
     cfg["service"]["token"] = "s3cret"
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     mcp_headers = {"Accept": "application/json, text/event-stream"}
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         assert c.get("/healthz").status_code == 401
@@ -519,7 +507,7 @@ def test_serve_refuses_to_start_on_a_broken_config(tmp_path, monkeypatch):
 
 def test_serve_exits_3_when_locked(cfg, store, tmp_path, monkeypatch):
     """The LOSING instance configures nothing: no HF_HUB_OFFLINE, no handlers."""
-    a = _daemon(cfg, store, tmp_path)
+    a = fake_daemon(cfg, store, tmp_path)
     with held(a):
         offline_calls = []
         monkeypatch.setattr(dmod, "hf_offline_if_cached", lambda c: offline_calls.append(c))
@@ -542,7 +530,7 @@ def test_a_daemon_log_line_reaches_stderr_once_beside_a_root_console_handler(cfg
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)   # an interactive `serve`
     root.addHandler(sdk_console)
     try:
-        _daemon(cfg, store, tmp_path)._configure_process()
+        fake_daemon(cfg, store, tmp_path)._configure_process()
         logging.getLogger("mainframe.probe").info("exactly-once marker")
         assert capsys.readouterr().err.count("exactly-once marker") == 1
     finally:
@@ -592,7 +580,7 @@ def test_stderr_handler_only_for_a_terminal(cfg, store, tmp_path, monkeypatch, f
             pass
     monkeypatch.setattr(sys, "stderr", None if stderr is None else _Stream(stderr == "tty"))
     before = list(fresh_logging.handlers)
-    _daemon(cfg, store, tmp_path)._configure_process()
+    fake_daemon(cfg, store, tmp_path)._configure_process()
     added = _added(fresh_logging, before)
     streams = [h for h in added if type(h) is logging.StreamHandler]
     assert len(streams) == (1 if stderr == "tty" else 0)
@@ -602,7 +590,7 @@ def test_stderr_handler_only_for_a_terminal(cfg, store, tmp_path, monkeypatch, f
 def test_daemon_log_rotates(cfg, store, tmp_path, fresh_logging):
     """Neither log used to rotate: 5 MB x 3 bounds daemon.log at 20 MB."""
     before = list(fresh_logging.handlers)
-    _daemon(cfg, store, tmp_path)._configure_process()
+    fake_daemon(cfg, store, tmp_path)._configure_process()
     (rotating,) = [h for h in _added(fresh_logging, before) if isinstance(h, logging.FileHandler)]
     assert isinstance(rotating, logging.handlers.RotatingFileHandler)
     assert (rotating.maxBytes, rotating.backupCount) == (5 * 1024 * 1024, 3)
@@ -612,7 +600,7 @@ def test_daemon_log_rotates(cfg, store, tmp_path, fresh_logging):
 
 def test_progress_bars_are_disabled_before_models_load(cfg, store, tmp_path, fresh_logging):
     """Weight-loading progress bars were one very long `\\r` line per load in daemon.out."""
-    _daemon(cfg, store, tmp_path)._configure_process()
+    fake_daemon(cfg, store, tmp_path)._configure_process()
     assert os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] == "1"
 
 
@@ -623,7 +611,7 @@ def test_progress_bars_stay_disabled_when_the_hub_was_imported_first(cfg, store,
     from huggingface_hub import utils as hub
     hub.enable_progress_bars()
     try:
-        _daemon(cfg, store, tmp_path)._configure_process()
+        fake_daemon(cfg, store, tmp_path)._configure_process()
         assert hub.are_progress_bars_disabled()
     finally:
         hub.enable_progress_bars()
@@ -645,7 +633,7 @@ def _threads(name):
 
 
 def test_mode_off_starts_no_distiller(cfg, store, tmp_path):
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         assert d.distiller is None and not _threads("distiller")
         assert c.get("/status").json()["distill"] == {"mode": "off", "worker_alive": False}
@@ -653,11 +641,9 @@ def test_mode_off_starts_no_distiller(cfg, store, tmp_path):
 
 def test_shadow_mode_starts_and_stops_the_distiller_cleanly(cfg, store, tmp_path, monkeypatch, projects_dir):
     _distilling(cfg, monkeypatch, projects_dir, call=lambda *a, **kw: {"ok": False, "error": "exit"})
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as c:
-        deadline = time.monotonic() + 10
-        while c.get("/status").json()["distill"]["initializing"] and time.monotonic() < deadline:
-            time.sleep(0.02)
+        wait_for(lambda: not c.get("/status").json()["distill"]["initializing"], 10)
         st = c.get("/status").json()["distill"]
         assert st["mode"] == "shadow" and st["initializing"] is False and st["worker_alive"] is True
         assert d.app.distiller is d.distiller
@@ -679,7 +665,7 @@ def _blocked_in_a_call(cfg, store, tmp_path, monkeypatch, pdir):
     _distilling(cfg, monkeypatch, pdir, call)
     (Path(cfg["paths"]["repos_dir"]) / "p").mkdir(parents=True, exist_ok=True)
     pdir.mkdir()
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     d.distiller = dmod.Distiller(cfg, d.app.lanes, d.app.events)
     d.distiller.run_round()                                       # the baseline
     write(SimpleNamespace(pdir=pdir, repos=Path(cfg["paths"]["repos_dir"])),

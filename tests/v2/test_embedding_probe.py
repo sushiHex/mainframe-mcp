@@ -1,6 +1,5 @@
 """Probe contracts and actual Windows child cleanup, without models or CUDA."""
 
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -9,16 +8,15 @@ import time
 
 import pytest
 
+from v2.helpers import load_script, wait_for
+
 EVAL = Path(__file__).resolve().parents[2] / 'eval'
 sys.path.insert(0, str(EVAL))
 
 
 @pytest.fixture
 def probe():
-    spec = importlib.util.spec_from_file_location('embedding_probe', EVAL / 'embedding_probe.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_script('embedding_probe', 'eval/embedding_probe.py')
 
 
 def test_wrong_snapshot_and_changed_custom_code_refused_before_loading(probe, tmp_path):
@@ -79,9 +77,7 @@ def test_owned_job_stops_descendants_after_launcher_exits(tmp_path):
         assert worker.api.QueryInformationJobObject(worker.job, 9, info, len(info), None)
         flags = int.from_bytes(info.raw[16:20], 'little')
         assert flags & 0x2000 and not flags & (0x100 | 0x200)
-        deadline = time.monotonic() + 10
-        while (not child_pid.exists() or worker.poll() is None) and time.monotonic() < deadline:
-            time.sleep(.05)
+        wait_for(lambda: child_pid.exists() and worker.poll() is not None, 10)
         assert child_pid.exists() and worker.poll() == 0
         child = psutil.Process(int(child_pid.read_text()))
         assert child.is_running()
@@ -108,9 +104,7 @@ def test_owned_worker_receives_permit_without_reading_a_file(tmp_path):
     try:
         worker.publish({'nonce': 'test', 'allowed': True, 'at': time.monotonic(),
                         'settings': {'stale_s': 10}})
-        deadline = time.monotonic() + 10
-        while worker.poll() is None and time.monotonic() < deadline:
-            time.sleep(.02)
+        wait_for(lambda: worker.poll() is not None, 10)
         assert worker.poll() == 0
         assert json.loads(result.read_text()) == {'received': True}
     finally:

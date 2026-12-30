@@ -8,10 +8,7 @@ import pytest
 
 from mainframe.adapters import cli
 from mainframe.distill import loop, replay
-
-
-def rec(**fields):
-    return json.dumps(fields, separators=(",", ":"))
+from v2.helpers import read_jsonl, rec
 
 
 def transcript(path: Path, texts):
@@ -54,7 +51,7 @@ def test_each_run_starts_fresh_and_keeps_every_reply(tmp_path):
         run = session / f"run-{k}"
         state = json.loads((run / "state.json").read_text(encoding="utf-8"))
         assert [a["statement"] for a in state["accepted"].values()] == ["The watcher debounces for 2 seconds."]
-        calls = [json.loads(line) for line in (run / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        calls = read_jsonl(run / "calls.jsonl")
         assert [(c["summary"], c["pass"]) for c in calls] == [(1, "extract"), (1, "audit"), (2, "extract"), (2, "audit")]
         assert all(c["reply"] is not None and c["cost_usd"] == 0.01 for c in calls)
         assert len((run / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 2
@@ -125,7 +122,7 @@ def test_a_garbled_reply_is_a_failed_call_retried_once_then_the_run_stops(tmp_pa
     run = result["s"]["runs"][0]
     assert run["summaries"] == 0 and run["error"].startswith("summary 1 audit: ")
     assert [m for m, _ in model.prompts] == ["haiku", "sonnet", "sonnet"]   # only the bad call is repeated
-    calls = [json.loads(x) for x in (out / "s" / "run-1" / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    calls = read_jsonl(out / "s" / "run-1" / "calls.jsonl")
     assert [c["ok"] for c in calls] == [True, False, False] and calls[1]["reply"] == '{"retire": ['
 
 
@@ -141,7 +138,7 @@ def test_a_garbled_replys_text_is_kept_in_calls_only_never_printed(tmp_path, cap
     run = result["s"]["runs"][0]
     assert run["error"] == "summary 1 extract: bad_reply"
     assert "SECRET" not in json.dumps(result) and "SECRET" not in "".join(lines)
-    calls = [json.loads(x) for x in (out / "s" / "run-1" / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    calls = read_jsonl(out / "s" / "run-1" / "calls.jsonl")
     assert [c["reply"] for c in calls] == ["SECRET-REPLY-TEXT is not json"] * 2
     assert all("SECRET" not in c["error"] for c in calls)
 

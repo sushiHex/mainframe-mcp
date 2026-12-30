@@ -98,32 +98,32 @@ class MutationQueue:
                 break
             if item is _STOP:
                 continue
-            _, _, _, _, fut = item
+            _, _, fut = item
             fut.set_exception(QueueStopped("mutation queue is stopping"))
         self._thread = None
         self._stop_sent = False
         return True
 
-    def submit(self, name: str, fn, *args, **kwargs) -> Future:
+    def submit(self, name: str, fn) -> Future:
         with self._lock:
             if not self.accepting:
                 raise QueueStopped("mutation queue is stopping")
             fut: Future = Future()
-            self._q.put((name, fn, args, kwargs, fut))
+            self._q.put((name, fn, fut))
         return fut
 
-    def run(self, name: str, fn, *args, timeout=None, **kwargs):
-        return self.submit(name, fn, *args, **kwargs).result(timeout=timeout)
+    def run(self, name: str, fn, timeout=None):
+        return self.submit(name, fn).result(timeout=timeout)
 
     def _loop(self):
         while True:
             item = self._q.get()
             if item is _STOP:
                 return
-            name, fn, args, kwargs, fut = item
+            name, fn, fut = item
             self.running = name
             try:
-                fut.set_result(fn(*args, **kwargs))
+                fut.set_result(fn())
             except BaseException as e:  # noqa: BLE001 — a job must never kill the writer
                 logger.warning(f"job {name} failed: {e}")
                 if self.events is not None:

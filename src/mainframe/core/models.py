@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from mainframe.core.device import empty_cuda_cache, is_device_failure, memory_pressure_guidance
+from mainframe.core.device import ModelUnavailable, empty_cuda_cache, is_device_failure, memory_pressure_guidance
 
 logger = logging.getLogger(__name__)
 
@@ -72,14 +72,14 @@ class Models:
                 pass
 
     def _get(self, role: str):
-        """Resolve or load a model. The caller holds `_lock`."""
+        """Resolve or load a model, or raise ModelUnavailable. The caller holds `_lock`."""
         obj = self._objects.get(role)
         if obj is not None:
             return obj
         status = self._state[role]
         wait = status.retry_in(self.clock())
         if wait > 0:
-            raise RuntimeError(f"{role} unavailable: {status.error}; retry in {int(wait)}s")
+            raise ModelUnavailable(f"{role} unavailable: {status.error}; retry in {int(wait)}s")
         self._set_state(role, "loading")
         try:
             obj = self._factories[role](self.config)
@@ -91,7 +91,7 @@ class Models:
             logger.warning("%s failed to load: %s", role, str(e))
             if guidance:
                 logger.warning("%s", guidance)
-            raise
+            raise ModelUnavailable(str(e)) from e
         self._objects[role] = obj
         try:
             model_info = getattr(obj, "info", None)

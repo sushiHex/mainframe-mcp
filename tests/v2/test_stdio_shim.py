@@ -63,6 +63,7 @@ class FakeLoopback:
         if self.post_error is not None:
             raise self.post_error
         self.received.append(json.loads(content))
+        self.url, self.headers = url, headers
         return _Response(url, self.status, {"result": "ok"})
 
 
@@ -106,53 +107,17 @@ def test_forward_empty_response_is_an_error():
 def test_make_post_rejects_stale_discovery(cfg):
     write_discovery(cfg, 1234, "n1")
 
-    class FakeHttp:
-        def get(self, url, headers=None):
-            class R:
-                status_code = 200
-                def json(self):
-                    return {"ok": True, "nonce": "other"}
-            return R()
+    post = make_post(cfg, http=FakeLoopback(1234, "other"))
+    with pytest.raises(ConnectionError) as e:
+        post(_req(1))
+    assert "not running" in str(e.value) and str(e.value).isascii()     # no em dash through cp1252
 
-    post = make_post(cfg, http=FakeHttp())
-    try:
-        post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
-        assert False, "should have raised ConnectionError"
-    except ConnectionError as e:
-        assert "not running" in str(e) and str(e).isascii()     # no em dash through cp1252
-
-    # Now test with matching nonce
-    class FakeHttpMatching:
-        def __init__(self):
-            self.posted_url = None
-            self.posted_headers = None
-
-        def get(self, url, headers=None):
-            class R:
-                status_code = 200
-                def json(self):
-                    return {"ok": True, "nonce": "n1"}
-            return R()
-
-        def post(self, url, content=None, headers=None):
-            self.posted_url = url
-            self.posted_headers = headers
-            class R:
-                status_code = 200
-                content = b'{"result": "ok"}'
-                def json(self):
-                    return {"result": "ok"}
-                def raise_for_status(self):
-                    pass
-            return R()
-
-    fake = FakeHttpMatching()
-    post = make_post(cfg, http=fake)
-    result = post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
-    assert result["result"] == "ok"
-    assert fake.posted_url == "http://127.0.0.1:1234/mcp"
-    assert fake.posted_headers["Accept"] == "application/json, text/event-stream"
-    assert fake.posted_headers["Content-Type"] == "application/json"
+    # Now with the matching nonce
+    fake = FakeLoopback(1234, "n1")
+    assert make_post(cfg, http=fake)(_req(1))["result"] == "ok"
+    assert fake.url == "http://127.0.0.1:1234/mcp"
+    assert fake.headers["Accept"] == "application/json, text/event-stream"
+    assert fake.headers["Content-Type"] == "application/json"
 
 
 def test_make_post_rediscovers_after_daemon_appears(cfg):
@@ -161,41 +126,16 @@ def test_make_post_rediscovers_after_daemon_appears(cfg):
     discovery, comes healthy) the next call re-discovers and succeeds."""
     write_discovery(cfg, 1234, "old")
 
-    class FakeHttp:
-        def __init__(self):
-            self.get_calls = 0
-
-        def get(self, url, headers=None):
-            self.get_calls += 1
-            status = 404 if self.get_calls == 1 else 200
-            body = {} if self.get_calls == 1 else {"ok": True, "nonce": "new"}
-            class R:
-                status_code = status
-                def json(self_inner):
-                    return body
-            return R()
-
-        def post(self, url, content=None, headers=None):
-            class R:
-                status_code = 200
-                content = b'{"result": "ok"}'
-                def json(self_inner):
-                    return {"result": "ok"}
-                def raise_for_status(self_inner):
-                    pass
-            return R()
-
-    fake = FakeHttp()
+    fake = FakeLoopback(1234, "new")
     post = make_post(cfg, http=fake)
 
     with pytest.raises(ConnectionError):
-        post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        post(_req(1))
 
     write_discovery(cfg, 1234, "new")   # models the daemon starting late
 
-    result = post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
-    assert result["result"] == "ok"
-    assert fake.get_calls == 2
+    assert post(_req(1))["result"] == "ok"
+    assert len(fake.probes) == 2
 
 
 def test_a_stale_cached_port_heals_within_the_call(cfg):

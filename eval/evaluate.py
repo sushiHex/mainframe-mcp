@@ -24,19 +24,21 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from corpus_identity import v1_entries
+from details_diff import aggregates
 from mainframe.config import hf_offline_if_cached, load_config
-from mainframe.core.embedder import Embedder
+from mainframe.core.hashing import file_hash
 from mainframe.core.indexer import LaneFile, prepare_document, DocFailure, UNCHANGED
-from mainframe.core.reranker import Reranker
+from mainframe.core.paths import dir_prefix
 from mainframe.core.store import INDEX_DIRNAME, Store
 from mainframe.memory.lanes import Lanes
 
 # ----- Configurable parameters (autoresearch modifies these) -----
 CHUNK_SIZE = 256            # tokens per chunk
 OVERLAP_RATIO = 0.35        # overlap between chunks
-MIN_SECTION_TOKENS = 10     # merge threshold for tiny sections
 FETCH_MULTIPLIER = 2        # overfetch ratio for reranking
 RERANK_TOP_K = 3            # how many results after reranking
 CANDIDATE_POOL = None       # vector+FTS pool floor fed to the reranker. None ->
@@ -73,21 +75,9 @@ def corpus_from_manifest(config: dict, manifest_path) -> list:
     LaneFiles (project = first path component under repos_dir, else '_manifest').
     Used by the parity gates so the rebuild measures the same documents as the
     reference run instead of whatever repos_dir holds today."""
-    import json
-    from mainframe.core.paths import canonical
-    repos = canonical(config["paths"]["repos_dir"]).rstrip("/") + "/"
-    data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    out = []
-    for key in data.get("files", {}):
-        kk = key.replace("\\", "/")
-        if "/research/sessions/" in kk or "/library/sessions/" in kk:
-            continue
-        c = canonical(key)
-        if not Path(c).exists():
-            continue
-        project = c[len(repos):].split("/", 1)[0] if c.startswith(repos) else "_manifest"
-        out.append(LaneFile(c, "knowledge", project))
-    return sorted(out, key=lambda f: f.path)
+    repos = dir_prefix(config["paths"]["repos_dir"])
+    return [LaneFile(p, "knowledge", p[len(repos):].split("/", 1)[0] if p.startswith(repos) else "_manifest")
+            for p in sorted(v1_entries(manifest_path)) if Path(p).exists()]
 
 
 def rebuild_index(store, embedder, files, chunk_cfg, batch_size: int = 50) -> int:
@@ -166,9 +156,8 @@ def judge_query(raw_results: list, reranked: list, expected_file: str, expected_
     for the same run.
 
     `reranked` is the SCORED window (RERANK_TOP_K entries) hit@k/MRR are
-    computed from — found_rank/text_match_at_1 keep their original meaning
-    (rank within that window; break on the first match exactly like the
-    original inline loop, so this refactor cannot move an aggregate).
+    computed from: found_rank is the expected file's rank within it, and
+    text_match_at_1 says its first entry is the answer passage.
     `full_reranked` is the reranker's COMPLETE ordering across the whole
     pool (Gap 1: only available when --details asked for it); when omitted
     it falls back to `reranked`, so a caller that never sees the full
@@ -179,25 +168,13 @@ def judge_query(raw_results: list, reranked: list, expected_file: str, expected_
     ANSWER passage (a chunk of that file whose text also contains
     expected_text) — a file can be "in the pool" while its answer passage
     is not, and text_match_at_1 only ever reflects the latter at rank 1."""
-    if full_reranked is None:
-        full_reranked = reranked
+    def ranks(order):
+        return _first_matches([raw_results[i] for i, _ in order], expected_file, expected_text)
 
     expected_best_pool_rank, expected_text_pool_rank = _first_matches(
         raw_results, expected_file, expected_text)
-
-    found_rank = None
-    text_match_at_1 = False
-    for rank, (orig_idx, score) in enumerate(reranked, 1):
-        r = raw_results[orig_idx]
-        if matches_expected(r.get("doc_path", ""), expected_file):
-            found_rank = rank
-            if rank == 1:
-                text_match_at_1 = expected_text.lower() in r.get("text", "").lower()
-            break
-
-    full_rows = [raw_results[orig_idx] for orig_idx, _ in full_reranked]
-    expected_full_rank, expected_text_full_rank = _first_matches(
-        full_rows, expected_file, expected_text)
+    found_rank, text_rank = ranks(reranked)
+    expected_full_rank, expected_text_full_rank = ranks(reranked if full_reranked is None else full_reranked)
 
     return {
         "expected_in_pool": expected_best_pool_rank is not None,
@@ -205,7 +182,7 @@ def judge_query(raw_results: list, reranked: list, expected_file: str, expected_
         "expected_text_in_pool": expected_text_pool_rank is not None,
         "expected_text_pool_rank": expected_text_pool_rank,
         "found_rank": found_rank,
-        "text_match_at_1": text_match_at_1,
+        "text_match_at_1": text_rank == 1,
         "expected_full_rank": expected_full_rank,
         "expected_text_full_rank": expected_text_full_rank,
     }
@@ -227,10 +204,7 @@ def _content_sha256(r: dict) -> str | None:
     if content_hash:
         return content_hash[:16]
     text = r.get("text")
-    if text is None:
-        return None
-    import hashlib
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return None if text is None else file_hash(text)[:16]
 
 
 def build_detail_record(index: int, tq: dict, raw_results: list, reranked: list,
@@ -255,42 +229,28 @@ def build_detail_record(index: int, tq: dict, raw_results: list, reranked: list,
     stably, so equal scores inherit that input order)."""
     expected_file = tq["expected_file"]
     expected_text = tq.get("expected_text_contains", "")
-    top = []
-    for rank, (orig_idx, score) in enumerate(reranked, 1):
+
+    def entry(rank, orig_idx, score):
         r = raw_results[orig_idx]
         doc_path = r.get("doc_path", "")
-        text = r.get("text", "")
-        top.append({
+        return {
             "rank": rank,
             "doc_path": doc_path,
             "chunk_index": r.get("chunk_index"),
-            "heading": r.get("heading", ""),
+            "pool_rank": orig_idx + 1,
             "rerank_score": round(float(score), 4),
             "expected": matches_expected(doc_path, expected_file),
-            "text_match": expected_text.lower() in text.lower(),
+            "text_match": expected_text.lower() in r.get("text", "").lower(),
             "content_sha256": _content_sha256(r),
-            "pool_rank": orig_idx + 1,
-            "preview": text[:200],
-        })
+        }
 
+    top = [{**entry(rank, i, score), "heading": raw_results[i].get("heading", ""),
+            "preview": raw_results[i].get("text", "")[:200]}
+           for rank, (i, score) in enumerate(reranked, 1)]
     full_order = None
     if has_pool:
-        source = full_reranked if full_reranked is not None else reranked
-        full_order = []
-        for rank, (orig_idx, score) in enumerate(source, 1):
-            r = raw_results[orig_idx]
-            doc_path = r.get("doc_path", "")
-            text = r.get("text", "")
-            full_order.append({
-                "rank": rank,
-                "doc_path": doc_path,
-                "chunk_index": r.get("chunk_index"),
-                "pool_rank": orig_idx + 1,
-                "rerank_score": round(float(score), 4),
-                "expected": matches_expected(doc_path, expected_file),
-                "text_match": expected_text.lower() in text.lower(),
-                "content_sha256": _content_sha256(r),
-            })
+        full_order = [entry(rank, i, score) for rank, (i, score) in
+                      enumerate(reranked if full_reranked is None else full_reranked, 1)]
 
     return {
         "index": index,
@@ -349,7 +309,7 @@ def _package_versions(names: list) -> dict:
     return out
 
 
-def build_cell_provenance(config: dict, results: dict, embedder_info: dict, reranker_info: dict,
+def build_cell_provenance(config: dict, embedder_info: dict, reranker_info: dict,
                           query_set_path, corpus_manifest, repo_root, harness_path: str) -> dict:
     """Extend the --details cell with provenance the harness can already
     resolve without loading anything new: the checkout's git HEAD,
@@ -361,8 +321,7 @@ def build_cell_provenance(config: dict, results: dict, embedder_info: dict, rera
     Reranker's `.info` exposes only the resulting `precision`, not the
     config knob that produced it), a hash of the query set actually scored,
     the corpus manifest path (if any), and the resident retrieval package
-    versions. `results` is accepted for symmetry with write_details_file's
-    existing params/models/mode cell fields but is not read today.
+    versions.
 
     Git and package lookups are best-effort (`_git_head`/`_package_versions`
     degrade to None/absent rather than raising) — this must never fail an
@@ -395,19 +354,16 @@ def write_details_file(path, results: dict, records: list, provenance: dict | No
     p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def evaluate(
-    embedder: Embedder,
-    reranker: Reranker,
-    store: Store,
-    test_queries: list[dict],
-) -> dict:
-    """Run test queries and compute retrieval metrics."""
-    hits_at_1 = 0
-    hits_at_3 = 0
-    hits_at_5 = 0
-    text_matches = 0
-    reciprocal_ranks = []
+def _metrics(judgements: list) -> dict:
+    """The scores of a run, the same formula for both evaluators."""
+    m = aggregates(judgements)
+    return {**m, "total_queries": len(judgements),
+            "score": m["mrr"] * 0.4 + m["hit_at_1"] * 0.3 + m["text_match_at_1"] * 0.3}
 
+
+def evaluate(embedder, reranker, store: Store, test_queries: list[dict]) -> dict:
+    """Run test queries and compute retrieval metrics."""
+    judgements = []
     for qi, tq in enumerate(test_queries):
         query = tq["query"]
         expected_file = tq["expected_file"]
@@ -423,14 +379,6 @@ def evaluate(
 
         if CANDIDATE_DUMP is not None:
             CANDIDATE_DUMP[query] = [[r["doc_path"], int(r["chunk_index"])] for r in raw_results]
-
-        if not raw_results:
-            reciprocal_ranks.append(0.0)
-            if DETAILS_DUMP is not None:
-                judged = judge_query([], [], expected_file, expected_text, full_reranked=[])
-                DETAILS_DUMP.append(build_detail_record(qi, tq, [], [], judged, has_pool=True,
-                                                        full_reranked=[]))
-            continue
 
         texts = [r["text"] for r in raw_results]
         headings = [r.get("heading", "") for r in raw_results]
@@ -451,41 +399,20 @@ def evaluate(
 
         judged = judge_query(raw_results, reranked, expected_file, expected_text,
                              full_reranked=full_reranked)
-        found_rank = judged["found_rank"]
-        if found_rank == 1:
-            hits_at_1 += 1
-            if judged["text_match_at_1"]:
-                text_matches += 1
-        if found_rank is not None and found_rank <= 3:
-            hits_at_3 += 1
-        if found_rank is not None and found_rank <= 5:
-            hits_at_5 += 1
-
-        reciprocal_ranks.append(1.0 / found_rank if found_rank else 0.0)
-
+        judgements.append(judged)
         if DETAILS_DUMP is not None:
             DETAILS_DUMP.append(build_detail_record(qi, tq, raw_results, reranked, judged,
                                                      has_pool=True, full_reranked=full_reranked))
 
-    n = len(test_queries)
-    mrr = sum(reciprocal_ranks) / n if n else 0
-
-    return {
-        "hit_at_1": hits_at_1 / n if n else 0,
-        "hit_at_3": hits_at_3 / n if n else 0,
-        "hit_at_5": hits_at_5 / n if n else 0,
-        "mrr": mrr,
-        "text_match_at_1": text_matches / n if n else 0,
-        "total_queries": n,
-        "score": (mrr * 0.4 + hits_at_1 / n * 0.3 + text_matches / n * 0.3) if n else 0,
-    }
+    within_5 = sum(1 for j in judgements if j["found_rank"] is not None and j["found_rank"] <= 5)
+    return {**_metrics(judgements), "hit_at_5": within_5 / len(judgements) if judgements else 0.0}
 
 
-def evaluate_via_daemon(client, test_queries: list, limit: int = RERANK_TOP_K) -> dict:
+def evaluate_via_daemon(client, test_queries: list) -> dict:
     """Score the RUNNING daemon's search: no
     model load here, the daemon answers. Candidate dumps are not available.
 
-    Asks for exactly `limit` (= RERANK_TOP_K = 3) results, the SAME rank window
+    Asks for exactly RERANK_TOP_K (3) results, the SAME rank window
     in-process evaluate() scores. Asking for 5 let ranks 4-5 contribute
     0.25/0.20 to MRR that the in-process harness can never earn, so a --daemon
     score came out systematically higher than the in-process baselines the
@@ -498,15 +425,13 @@ def evaluate_via_daemon(client, test_queries: list, limit: int = RERANK_TOP_K) -
     expected_text_contains against the FULL chunk text. Scoring "detailed"
     here would under-count text_match_at_1 whenever the expected phrase sits
     past char 500, making --daemon scores incomparable to evaluate()'s."""
-    n = len(test_queries)
-    hits1 = hits3 = text = 0
-    rr = []
+    judgements = []
     for qi, tq in enumerate(test_queries, 1):
         try:
-            out = client.post("/search", json={"query": tq["query"], "limit": limit,
+            out = client.post("/search", json={"query": tq["query"], "limit": RERANK_TOP_K,
                                                "include_sessions": False, "response_format": "full"})
         except Exception as e:
-            sys.exit(f"daemon became unreachable at query {qi}/{n}: {e}")
+            sys.exit(f"daemon became unreachable at query {qi}/{len(test_queries)}: {e}")
 
         # Normalize to the doc_path/chunk_index/heading/text shape judge_query
         # and build_detail_record expect — the daemon's on-wire key is
@@ -520,20 +445,11 @@ def evaluate_via_daemon(client, test_queries: list, limit: int = RERANK_TOP_K) -
                            for i, r in enumerate(out.get("results", []))]
         judged = judge_query(daemon_rows, daemon_reranked, tq["expected_file"],
                              tq.get("expected_text_contains", ""))
-        rank = judged["found_rank"]
-        if judged["text_match_at_1"]:
-            text += 1
-        rr.append(1.0 / rank if rank else 0.0)
-        hits1 += rank == 1
-        hits3 += bool(rank and rank <= 3)
-
+        judgements.append(judged)
         if DETAILS_DUMP is not None:
             DETAILS_DUMP.append(build_detail_record(qi - 1, tq, daemon_rows, daemon_reranked,
                                                      judged, has_pool=False))
-    mrr = sum(rr) / n if n else 0
-    return {"total_queries": n, "hit_at_1": hits1 / n if n else 0, "hit_at_3": hits3 / n if n else 0,
-            "hit_at_5": None, "mrr": mrr, "text_match_at_1": text / n if n else 0,
-            "score": (mrr * 0.4 + hits1 / n * 0.3 + text / n * 0.3) if n else 0}
+    return {**_metrics(judgements), "hit_at_5": None}
 
 
 def choose_mode(args, daemon_alive: bool) -> str:
@@ -649,6 +565,9 @@ def main():
         if CANDIDATE_POOL is None:
             CANDIDATE_POOL = config["search"].get("candidate_pool", 20)
 
+        # Here, not at the top: scoring through the daemon needs neither them nor torch.
+        from mainframe.core.embedder import Embedder
+        from mainframe.core.reranker import Reranker
         embedder = Embedder(config)
         reranker = Reranker(config)
         embedder_info = embedder.info
@@ -687,7 +606,6 @@ def main():
             # constants, so the reported params and the actual chunking must
             # come from the same source or a sweep silently measures nothing.
             chunk_cfg = {"chunk_size": CHUNK_SIZE, "overlap_ratio": OVERLAP_RATIO,
-                        "min_section_tokens": MIN_SECTION_TOKENS,
                         # Not a sweep knob like the constants above — this is
                         # corpus policy, so the harness reads it from the live
                         # config (the gate must see what production sees).
@@ -712,7 +630,7 @@ def main():
         # Build results record
         results["params"] = {
             "chunk_size": CHUNK_SIZE, "overlap_ratio": OVERLAP_RATIO,
-            "min_section_tokens": MIN_SECTION_TOKENS, "fetch_multiplier": FETCH_MULTIPLIER,
+            "fetch_multiplier": FETCH_MULTIPLIER,
             "candidate_pool": CANDIDATE_POOL, "rerank_top_k": RERANK_TOP_K,
             "drop_headings": config["chunker"].get("drop_headings", []),
         }
@@ -729,7 +647,7 @@ def main():
     if args.details:
         repo_root = Path(__file__).resolve().parent.parent
         harness_path = Path(__file__).resolve().relative_to(repo_root).as_posix()
-        provenance = build_cell_provenance(config, results, embedder_info, reranker_info,
+        provenance = build_cell_provenance(config, embedder_info, reranker_info,
                                            TEST_QUERIES_PATH, args.corpus_manifest,
                                            repo_root, harness_path)
         write_details_file(args.details, results, DETAILS_DUMP or [], provenance=provenance)

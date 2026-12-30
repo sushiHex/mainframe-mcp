@@ -4,9 +4,7 @@ budget, and a status snapshot that never carries model text. GPU-free: fake
 calls, injected clocks, synthetic transcripts."""
 import json
 import os
-import shutil
 import sys
-import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
@@ -20,7 +18,9 @@ from mainframe.memory.lanes import Lanes
 from mainframe.service import distiller as dmod
 from mainframe.service.distiller import Distiller
 from mainframe.service.events import EventStore
-from v2.test_distill_session import Clock, Crash, Model, rec, summary
+from v2.fakes import Clock, Mono
+from v2.helpers import accounted, ledger, read_jsonl, rec, wait_for
+from v2.test_distill_session import Crash, Model, summary
 
 SIDS = [f"0f8e2c1a-1b2c-4d3e-8f40-5a6b7c8d9e{i:02d}" for i in range(10)]
 PDIR = None
@@ -29,23 +29,6 @@ PDIR = None
 @pytest.fixture(autouse=True)
 def _short_projects_dir(projects_dir, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "PDIR", projects_dir)
-
-
-class Mono:
-    def __init__(self):
-        self.t = 1000.0
-
-    def __call__(self):
-        return self.t
-
-
-@pytest.fixture
-def projects_dir():
-    """A projects directory under a short root: its subdirectory names spell
-    out the long pytest path of the repos, and Windows caps a path at 260."""
-    root = Path(tempfile.mkdtemp(prefix="cp"))
-    yield root / "p"
-    shutil.rmtree(root, ignore_errors=True)
 
 
 def make(tmp_path, cfg, projects=("alpha",), allow=("alpha",), exclude=(), limit=100, model=None,
@@ -90,12 +73,11 @@ def texts(tag, n=3):
 
 
 def meta(env, sid):
-    return json.loads((Path(env.cfg["paths"]["mainframe_dir"]) / "distill" / "sessions" / sid / "session.json")
-                      .read_text(encoding="utf-8"))
+    return json.loads((meta_dir(env, sid) / "session.json").read_text(encoding="utf-8"))
 
 
 def taken(env):
-    root = Path(env.cfg["paths"]["mainframe_dir"]) / "distill" / "sessions"
+    root = distill_dir(env) / "sessions"
     return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
 
 
@@ -131,7 +113,7 @@ def test_an_old_transcript_is_read_only_once_it_grows_with_a_new_summary(tmp_pat
     monkeypatch.setattr(source, "checkpoints", lambda p, *a, **k: record_reads.append(p) or real(p, *a, **k))
 
     assert env.d.run_round() is False                     # the baseline: nothing taken up
-    base = json.loads((Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json").read_text("utf-8"))
+    base = json.loads((distill_dir(env) / "baseline.json").read_text("utf-8"))
     assert list(base["projects"]["alpha"].values()) == [old.stat().st_size]
     os.utime(old, (time.time() + 60, time.time() + 60))   # touched, not grown
     env.d.run_round()
@@ -150,7 +132,7 @@ def test_an_old_transcript_is_read_only_once_it_grows_with_a_new_summary(tmp_pat
 
 
 def meta_dir(env, sid):
-    return Path(env.cfg["paths"]["mainframe_dir"]) / "distill" / "sessions" / sid
+    return distill_dir(env) / "sessions" / sid
 
 
 def test_a_new_transcript_is_taken_up_and_advanced_one_summary_per_round(tmp_path, cfg):
@@ -183,7 +165,7 @@ def test_a_failed_baseline_scan_is_retried_never_taken_as_empty(tmp_path, cfg, m
     env.d.run_round()
     env.d.run_round()
     assert taken(env) == [] and env.model.attempts == []
-    base = json.loads((Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json").read_text("utf-8"))
+    base = json.loads((distill_dir(env) / "baseline.json").read_text("utf-8"))
     assert list(base["projects"]["alpha"].values()) == [old.stat().st_size]
 
 
@@ -202,9 +184,8 @@ def test_an_unlistable_project_directory_is_retried_never_an_empty_baseline(tmp_
     monkeypatch.setattr(os, "scandir", scandir)
     env.d.run_round()
     assert env.d.status()["last_error"] == "baseline"
-    assert not (Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json").exists() or \
-        "alpha" not in json.loads((Path(cfg["paths"]["mainframe_dir"]) / "distill" / "baseline.json")
-                                  .read_text("utf-8"))["projects"]
+    assert not (distill_dir(env) / "baseline.json").exists() or \
+        "alpha" not in json.loads((distill_dir(env) / "baseline.json").read_text("utf-8"))["projects"]
     monkeypatch.setattr(os, "scandir", real)
     env.d.run_round()
     env.d.run_round()
@@ -366,7 +347,7 @@ def test_round_robin_one_summary_per_session_per_round_rotating_start(tmp_path, 
         env.d.run_round()                                 # exhausted: nothing more today
         after = [meta(env, s)["steps"] for s in SIDS[:3]]
         per_day.append([a - b for a, b in zip(after, before)])
-        env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+        env.day.next_day()
     assert all(sorted(d) == [0, 1, 1] for d in per_day), per_day
     assert [meta(env, s)["steps"] for s in SIDS[:3]] == [2, 2, 2]
 
@@ -381,7 +362,7 @@ def test_the_rotation_survives_a_restart(tmp_path, cfg):
         env.d = distiller(env)                            # restarted
         env.d.run_round()
         env.d.run_round()
-        env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+        env.day.next_day()
     assert [meta(env, s)["steps"] for s in SIDS[:3]] == [2, 2, 2]
 
 
@@ -561,7 +542,7 @@ def test_budget_exhaustion_suspends_and_resumes_the_next_day(tmp_path, cfg):
     assert len(kinds(env, "distill.budget")) == 1 and not kinds(env, "distill.failed")
     assert env.d.wake_in() == pytest.approx(30 * 60)
 
-    env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+    env.day.next_day()
     assert env.d.run_round() is True
     assert meta(env, SIDS[0])["steps"] == 3
     st = env.d.status()
@@ -586,7 +567,7 @@ def test_a_spent_budget_still_classifies_every_session(tmp_path, cfg):
 def test_the_budget_is_created_once_and_its_loss_stops_all_calls(tmp_path, cfg):
     env = make(tmp_path, cfg)
     env.d.run_round()
-    budget_file = Path(cfg["paths"]["mainframe_dir"]) / "distill" / "budget.json"
+    budget_file = distill_dir(env) / "budget.json"
     assert json.loads(budget_file.read_text(encoding="utf-8"))["calls"] == 0
     write(env, "alpha", SIDS[0], texts("AAA"))
     env.d.run_round()
@@ -617,8 +598,7 @@ def test_sessions_record_take_up_time_and_admission_order_across_restarts(tmp_pa
     env.d.run_round()
     assert sorted(meta(env, s)["admission"] for s in SIDS[:2]) == [1, 2] and meta(env, SIDS[2])["admission"] == 3
     assert utc(meta(env, SIDS[0])["taken_up_at"]) <= utc(meta(env, SIDS[2])["taken_up_at"])
-    steps = [json.loads(x) for x in (meta_dir(env, SIDS[0]) / "run-1" / "steps.jsonl").read_text("utf-8")
-             .splitlines()]
+    steps = read_jsonl(meta_dir(env, SIDS[0]) / "run-1" / "steps.jsonl")
     assert utc(steps[0]["committed_at"]) >= utc(meta(env, SIDS[0])["taken_up_at"])
 
 
@@ -629,15 +609,14 @@ def test_every_attempt_is_logged_when_reserved_committed_or_not(tmp_path, cfg):
     write(env, "alpha", SIDS[0], texts("AAA", 1))
     env.d.run_round()
     assert meta(env, SIDS[0])["steps"] == 0                                    # nothing committed
-    log = [json.loads(x) for x in (Path(cfg["paths"]["mainframe_dir"]) / "distill" / "attempts.jsonl")
-           .read_text("utf-8").splitlines()]
+    log = read_jsonl(distill_dir(env) / "attempts.jsonl")
     reserved = [x for x in log if "reserved_at" in x]
     assert [(x["pass"], x["model"], x["attempt"]) for x in reserved] == \
         [("extract", "haiku", 1), ("audit", "sonnet", 1), ("audit", "sonnet", 2)]
     assert {x["session"] for x in log} == {SIDS[0]} and {x["summary"] for x in log} == {"u1"}
     assert [x["outcome"] for x in log if "outcome" in x] == ["ok", "exit", "exit"]
     assert len(reserved) == len(model.attempts) == json.loads(
-        (Path(cfg["paths"]["mainframe_dir"]) / "distill" / "budget.json").read_text("utf-8"))["calls"]
+        (distill_dir(env) / "budget.json").read_text("utf-8"))["calls"]
 
 
 def test_no_call_is_made_that_the_attempt_log_cannot_record(tmp_path, cfg, monkeypatch):
@@ -692,9 +671,7 @@ def test_a_raising_call_is_reported_by_category_and_the_worker_lives(tmp_path, c
     write(env, "alpha", SIDS[0], texts("AAA"))
     env.d.start()
     try:
-        deadline = time.monotonic() + 10
-        while env.d.status()["last_error"] != "internal" and time.monotonic() < deadline:
-            time.sleep(0.02)
+        wait_for(lambda: env.d.status()["last_error"] == "internal", 10)
         st = env.d.status()
         assert st["last_error"] == "internal" and st["worker_alive"] is True
         assert "SECRET" not in json.dumps(env.events.recent(200)) and "SECRET" not in json.dumps(st)
@@ -751,9 +728,7 @@ def test_status_snapshots_are_consistent_under_concurrent_reads(tmp_path, cfg):
         t.start()
     env.d.start()
     try:
-        deadline = time.monotonic() + 20
-        while env.d.status()["steps_today"] < 15 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        wait_for(lambda: env.d.status()["steps_today"] >= 15, 20)
     finally:
         done.set()
         for t in readers:
@@ -862,7 +837,7 @@ def test_the_rotation_moves_only_when_a_session_is_served(tmp_path, cfg):
         env.d = distiller(env)                            # the daily restart
         for _ in range(3):
             env.d.run_round()
-        env.day.day = env.day.day.fromordinal(env.day.day.toordinal() + 1)
+        env.day.next_day()
     assert [meta(env, s)["steps"] for s in SIDS[:4]] == [1, 1, 1, 1]
 
 
@@ -870,26 +845,15 @@ def distill_dir(env) -> Path:
     return Path(env.cfg["paths"]["mainframe_dir"]) / "distill"
 
 
-def ledger(env) -> list:
-    return [json.loads(x) for x in (distill_dir(env) / "attempts.jsonl").read_text("utf-8").splitlines()]
-
-
-def accounted(env) -> tuple[set, set]:
-    """(the reservations the budget counted on its day, those the ledger records for that day)."""
-    b = json.loads((distill_dir(env) / "budget.json").read_text("utf-8"))
-    want = {f"{b['date']}#{k}" for k in range(1, b["calls"] + 1)}
-    return want, {x["reservation"] for x in ledger(env) if str(x.get("reservation")).startswith(b["date"] + "#")}
-
-
 def test_every_reservation_has_an_id_its_attempt_lines_reference(tmp_path, cfg):
     env = make(tmp_path, cfg)
     env.d.run_round()
     write(env, "alpha", SIDS[0], texts("AAA", 1))
     env.d.run_round()
-    want, have = accounted(env)
+    _, want, have = accounted(distill_dir(env))
     assert want == have and len(want) == 2
-    assert [x["reservation"] for x in ledger(env) if "outcome" in x] == [x["reservation"] for x in ledger(env)
-                                                                         if "reserved_at" in x]
+    lines = ledger(distill_dir(env))
+    assert [x["reservation"] for x in lines if "outcome" in x] == [x["reservation"] for x in lines if "reserved_at" in x]
 
 
 def test_a_reservation_whose_line_never_landed_is_recorded_at_restart(tmp_path, cfg, monkeypatch):
@@ -909,7 +873,7 @@ def test_a_reservation_whose_line_never_landed_is_recorded_at_restart(tmp_path, 
     assert env.model.attempts == []
     env.d = distiller(env)
     env.d.run_round()
-    want, have = accounted(env)
+    _, want, have = accounted(distill_dir(env))
     assert want == have and len(want) == 3 and env.d.status()["attempts"]["repaired"] == 1
 
 
@@ -925,8 +889,8 @@ def test_a_torn_last_ledger_line_is_cut_and_its_reservation_recorded(tmp_path, c
         f.write(b'{"session": "' + SIDS[0].encode() + b'", "reserv')                     # the line torn
     env.d = distiller(env)
     env.d.run_round()
-    assert path.read_bytes().endswith(b"\n") and all(isinstance(x, dict) for x in ledger(env))
-    want, have = accounted(env)
+    assert path.read_bytes().endswith(b"\n") and all(isinstance(x, dict) for x in ledger(distill_dir(env)))
+    _, want, have = accounted(distill_dir(env))
     assert want == have and env.d.status()["attempts"]["repaired"] == 1
 
 

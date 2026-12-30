@@ -5,19 +5,16 @@ in for loopback, so no port is opened and no model is loaded."""
 
 import io
 import json
-from pathlib import Path
 
 import httpx
 from starlette.testclient import TestClient
 
 from mainframe.adapters.mcp_stdio_shim import forward, make_post, run
-from mainframe.app import Mainframe
 from mainframe.core.paths import canonical
-from mainframe.service.daemon import Daemon, write_discovery
-from mainframe.service.events import EventStore
+from mainframe.service.daemon import write_discovery
 from v2.conftest import held
-from v2.fakes import fake_models
-from v2.helpers import write_md
+from v2.fakes import fake_daemon
+from v2.helpers import searchable_doc
 
 PORT = 8420                                     # fictitious: TestClient answers every port
 BASE = f"http://127.0.0.1:{PORT}"
@@ -43,11 +40,6 @@ class Loopback:
         return self._up().post(url, content=content, headers=headers)
 
 
-def _daemon(cfg, store, tmp_path):
-    app = Mainframe(cfg, models=fake_models(cfg), events=EventStore(tmp_path / "ev.db"), store=store)
-    return Daemon(cfg, app=app)
-
-
 def _line(id_, method, params=None) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params or {}})
 
@@ -67,8 +59,8 @@ def test_two_clients_share_one_daemon_and_captures_stay_opt_in(cfg, store, tmp_p
     """Two shims, two sessions, one daemon: both search the same index and see
     the same daemon identity. One captures; the other retrieves it with
     sessions enabled, while its ordinary search still excludes the capture."""
-    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# T\n\nqwen3 reranker text.\n")
-    d = _daemon(cfg, store, tmp_path)
+    searchable_doc(cfg)
+    d = fake_daemon(cfg, store, tmp_path)
     loopback = Loopback()
     alice, bob = make_post(cfg, http=loopback), make_post(cfg, http=loopback)
     with held(d), TestClient(d.build(), base_url=BASE) as daemon:
@@ -113,7 +105,7 @@ def test_a_client_started_before_the_daemon_recovers_once_it_is_up(cfg, store, t
     err = ask(2)["error"]
     assert "run `mainframe up`" in err["message"] and "10061" not in err["message"]
 
-    d = _daemon(cfg, store, tmp_path)
+    d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE) as daemon:
         loopback.daemon = daemon
         write_discovery(cfg, PORT, d.nonce)

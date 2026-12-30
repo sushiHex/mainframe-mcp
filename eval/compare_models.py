@@ -17,9 +17,11 @@ import statistics
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "eval"))
 
+from embedding_probe import PROFILES, validate_snapshot
 from trial_guard import TrialAborted, open_gate, write_json
 
 
@@ -134,6 +136,14 @@ def percentile(values: list[float], p: float) -> float:
     return ordered[lo] + (ordered[math.ceil(pos)] - ordered[lo]) * (pos - lo)
 
 
+def the_transformer(model):
+    """The one module that encloses the model's GPU work, for the gate to pace."""
+    found = [m for m in model.modules() if hasattr(m, 'auto_model')]
+    if len(found) != 1:
+        raise ValueError('guarded encoding requires one transformer')
+    return found[0]
+
+
 def experimental_factories(native_embedder: bool, bf16_reranker: bool, *, query_prompt=None, gate=None,
                            trust_remote_code=False):
     import torch
@@ -156,10 +166,7 @@ def experimental_factories(native_embedder: bool, bf16_reranker: bool, *, query_
                 # ST invokes its root forward directly; ST 5.4 also invokes the
                 # HF forward directly. Its enclosing Transformer module is the
                 # stable __call__ boundary enclosing actual GPU work in both.
-                transformers = [m for m in self.model.modules() if hasattr(m, 'auto_model')]
-                if len(transformers) != 1:
-                    raise ValueError('guarded native encoding requires one transformer')
-                gate.attach(transformers[0])
+                gate.attach(the_transformer(self.model))
 
         def _embed_at(self, texts, bs):
             with torch.inference_mode():
@@ -186,7 +193,6 @@ def experimental_factories(native_embedder: bool, bf16_reranker: bool, *, query_
             self.heading_inject = cfg.get("heading_inject", False)
             self.default_top_k = config["search"]["rerank_top_k"]
             self._backend = "cross-encoder"
-            self._quantized = False
             self.model = CrossEncoder(
                 self.model_name, device="cuda", max_length=2048, trust_remote_code=False,
                 model_kwargs={"dtype": torch.bfloat16, "attn_implementation": "sdpa"})
@@ -221,37 +227,27 @@ def experimental_factories(native_embedder: bool, bf16_reranker: bool, *, query_
             gate.wait()
             trial_call(super().__init__, config)
             if not native_embedder:
-                transformers = [m for m in self.model.modules() if hasattr(m, 'auto_model')]
-                if len(transformers) != 1:
-                    raise TrialAborted('paced encoding requires one transformer')
-                gate.attach(transformers[0])
+                gate.attach(trial_call(the_transformer, self.model))
 
         def _load_manual_quantized(self, *args):
             raise TrialAborted('trial model loading failed; fallback prohibited')
 
-        def embed(self, texts, batch_size=None):
+        def embed(self, texts):
             gate.wait()
             if not texts:
                 return []
-            bs = min(batch_size or self.batch_size, self._safe_batch)
-            return trial_call(self._embed_at, texts, bs)
+            return trial_call(self._embed_at, texts, min(self.batch_size, self._safe_batch))
 
     return PacedEmbedder, PacedReranker
 
 
 def run(args):
     # Validate immutable inputs and output isolation before initializing CUDA.
-    import subprocess
+    from mainframe.core.paths import canonical, in_git_checkout
 
     manifest, manifest_hash = load_manifest(args.manifest)
-    for path in (args.output, args.index):
-        parent = path.resolve()
-        while not parent.exists():
-            parent = parent.parent
-        probe = subprocess.run(["git", "-C", str(parent), "rev-parse", "--show-toplevel"],
-                               capture_output=True, text=True)
-        if probe.returncode == 0:
-            raise ValueError("comparison output and indexes must be outside Git worktrees")
+    if in_git_checkout(args.output) or in_git_checkout(args.index):
+        raise ValueError("comparison output and indexes must be outside Git worktrees")
     args.output.mkdir(parents=True, exist_ok=False)
     config = json.loads(args.config.read_text(encoding="utf-8"))
     if args.native_embedder and config["embedder"].get("quantize", True):
@@ -260,11 +256,10 @@ def run(args):
     gate = None
     profile = None
     if args.permit:
-        gate, settings = open_gate(args.permit, args.nonce, stdin=args.permit_stdin)
+        gate, _ = open_gate(args.permit, args.nonce, stdin=args.permit_stdin)
         os.environ['HF_HUB_OFFLINE'] = '1'
         os.environ['HF_DATASETS_OFFLINE'] = '1'
     if args.candidate:
-        from embedding_probe import validate_snapshot
         profile = validate_snapshot(args.candidate, Path(config['embedder']['model']))
         if not args.native_embedder:
             raise ValueError('candidate profiles require native encoding')
@@ -272,7 +267,6 @@ def run(args):
     import torch
     from mainframe.core.indexer import DocFailure, LaneFile, prepare_document
     from mainframe.core.models import Models
-    from mainframe.core.paths import canonical
     from mainframe.core.search import SearchService
     from mainframe.core.store import Store
 
@@ -308,9 +302,9 @@ def run(args):
     report.update(guard_nonce=args.nonce, candidate=profile, memory_policy='observe',
                   responsiveness='unvalidated', versions={name: importlib.metadata.version(name) for name in
                   ('torch', 'sentence-transformers', 'transformers', 'bitsandbytes', 'lancedb')},
-                  source_sha256={str(p.relative_to(Path(__file__).resolve().parents[1])): digest(p.read_bytes())
-                  for p in [Path(__file__).resolve(), Path(__file__).with_name('trial_guard.py').resolve(),
-                            *sorted((Path(__file__).resolve().parents[1] / 'src' / 'mainframe' / 'core').glob('*.py'))]})
+                  source_sha256={str(p.relative_to(ROOT)): digest(p.read_bytes())
+                                 for p in [ROOT / 'eval' / 'compare_models.py', ROOT / 'eval' / 'trial_guard.py',
+                                           *sorted((ROOT / 'src' / 'mainframe' / 'core').glob('*.py'))]})
 
     def save():
         write_json(args.output / 'report.json', report)
@@ -460,7 +454,7 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--native-embedder", action="store_true")
     parser.add_argument("--bf16-reranker", action="store_true")
-    parser.add_argument('--candidate', choices=['nemotron', 'harrier', 'voyage'])
+    parser.add_argument('--candidate', choices=list(PROFILES))
     parser.add_argument('--permit', type=Path)
     parser.add_argument('--nonce')
     parser.add_argument('--permit-stdin', action='store_true')

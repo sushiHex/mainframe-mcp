@@ -21,7 +21,7 @@ from mainframe.core.classify import (CAPTURE_LANE, KNOWLEDGE_DIRS, KNOWLEDGE_LAN
                                      _ROOT_LOWER)  # _ROOT_LOWER: one shared source of case-folded root names
 from mainframe.core.hashing import content_hash
 from mainframe.core.indexer import LaneFile
-from mainframe.core.paths import canonical
+from mainframe.core.paths import canonical, folded
 from mainframe.memory.frontmatter import split
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,6 @@ SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "extracte
 SKIP_FILES = frozenset({"README.md", "CONTRIBUTING.md", "CHANGELOG.md", "LICENSE.md",
                         "TODO.md", "NEWS.md", "SCORECARD.md"})
 ADHOC_PROJECT = "_adhoc"
-QUARANTINE = "quarantine"
 OVERFLOW = "overflow"
 SAFE_NAME_RE = re.compile(r"^(?:_adhoc|[A-Za-z0-9][A-Za-z0-9._-]*)$")
 
@@ -92,10 +91,27 @@ def capture_id_of(path) -> str:
     return cid or content_hash(body)[:16]
 
 
+def _in_knowledge(low) -> bool:
+    """The directory half of the knowledge rule. `low` = the case-folded
+    directory parts below the project dir."""
+    return (not any(p in _SKIP_DIRS_L for p in low)
+            # The v1 raw capture lane is separate from v2 knowledge and captures.
+            and not any(a == "research" and b == "sessions" for a, b in zip(low, low[1:]))
+            and any(p in _KNOWLEDGE_DIRS_L for p in low))
+
+
+def _is_link(d: Path, root_real: str) -> bool:
+    """Is directory `d` a junction or symlink rather than a real child of
+    `root_real`? Links are not enumerated: the real directory is, under its own
+    name, or it is outside the root."""
+    return os.path.normcase(os.path.realpath(d)) != os.path.normcase(os.path.join(root_real, d.name))
+
+
 class Lanes:
     def __init__(self, config: dict):
         self.repos_dir = Path(config["paths"]["repos_dir"])
         self.mainframe_dir = Path(config["paths"]["mainframe_dir"])
+        self.captures = self.mainframe_dir / "captures"
         self.include_projects = list(config["paths"].get("include_projects", []) or [])
         self.exclude_projects = list(config["paths"].get("exclude_projects", []) or [])
         self.skipped_projects = 0
@@ -103,19 +119,7 @@ class Lanes:
         # cached once so resolve() and the walkers don't re-stat on every call.
         self._repos_real = os.path.realpath(self.repos_dir)
         self._mainframe_real = os.path.realpath(self.mainframe_dir)
-        self._captures_real = os.path.realpath(self.mainframe_dir / "captures")
-
-    @staticmethod
-    def _within(root, candidate: str) -> bool:
-        """Is `candidate` `root` itself or inside it? Both are canonicalized
-        here, so either may be a raw realpath or an already-canonical string.
-
-        This is the containment `resolve()` gets for free by realpath-ing
-        first and then asking `relative_to`. The enumerators walk the tree
-        instead, so they must ask it explicitly — see the callers."""
-        r = os.path.normcase(str(root)).replace("\\", "/").rstrip("/")
-        c = os.path.normcase(str(candidate)).replace("\\", "/")
-        return c == r or c.startswith(r + "/")
+        self._captures_real = os.path.realpath(self.captures)
 
     def in_scope(self, project_name: str) -> bool:
         included = not self.include_projects or any(
@@ -138,17 +142,50 @@ class Lanes:
         raises OSError: "could not look" is never "absent"."""
         want = os.path.normcase(name)
         for d in sorted(self.repos_dir.iterdir()):
-            if os.path.normcase(d.name) != want or d.name.startswith(".") or not d.is_dir():
-                continue
-            if os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.join(self._repos_real, d.name)):
+            if (os.path.normcase(d.name) == want and not d.name.startswith(".") and d.is_dir()
+                    and not _is_link(d, self._repos_real)):
                 return d.name, d
         return None
+
+    # ---- membership ----
+
+    def _covers(self, project: str) -> bool:
+        """Does the knowledge lane read this project? A dotted directory is never one."""
+        return not project.startswith(".") and self.in_scope(project)
+
+    def _member(self, path: str):
+        """THE lane rule: (lane, project) for a forward-slash path judged from
+        its spelling alone, or None. `resolve()` asks it about a real file,
+        `could_belong()` about a path that may no longer exist."""
+        rel = self._rel_parts(path, self._captures_real)
+        if rel is not None:
+            if len(rel) == 2 and SAFE_NAME_RE.match(rel[0]) and rel[1].lower().endswith(".md"):
+                return CAPTURE_LANE, rel[0]
+            return None
+        rel = self._rel_parts(path, self._repos_real)
+        if rel is None or len(rel) < 2 or not self._covers(rel[0]) or not self._classify(rel[1:-1], rel[-1]):
+            return None
+        return KNOWLEDGE_LANE, rel[0]
+
+    def resolve(self, path):
+        """Lane membership for ONE path — same rule as the enumerators."""
+        return self._resolved(os.path.realpath(path))
+
+    def _resolved(self, real: str):
+        """`resolve()` for a path `realpath` has already resolved: its on-disk
+        spelling, no symlink left in it. The file looked at is the one the
+        stored spelling opens. `Path.is_file`, not `os.path.isfile`: before
+        Python 3.14 it raises for a file that cannot be inspected, and a rescan
+        deletes the rows of what does not resolve."""
+        c = folded(real)
+        member = self._member(real.replace("\\", "/")) if Path(c).is_file() else None
+        return LaneFile(c, *member) if member else None
 
     # ---- knowledge ----
 
     @staticmethod
     def _classify(parts, name: str) -> bool:
-        """THE knowledge rule, shared by knowledge_files() and resolve():
+        """THE knowledge rule, shared by knowledge_files() and `_member`:
         `parts` = directory parts below the project dir, `name` = file name.
         Case-insensitive throughout so a mixed-case dir/file spelling on disk
         still matches (Windows especially)."""
@@ -156,14 +193,7 @@ class Lanes:
         if not n.endswith(".md") or n in _SKIP_FILES_L:
             return False
         low = [p.lower() for p in parts]
-        if any(p in _SKIP_DIRS_L for p in low):
-            return False
-        if any(a == "research" and b == "sessions" for a, b in zip(low, low[1:])):
-            # The v1 raw capture lane is separate from v2 knowledge and captures.
-            return False
-        if not low:
-            return n in _ROOT_LOWER
-        return any(p in _KNOWLEDGE_DIRS_L for p in low)
+        return _in_knowledge(low) if low else n in _ROOT_LOWER
 
     def _contained(self, path, root: str, lane: str, project: str):
         """The LaneFile for `path`, or None when the CANONICAL path is not a
@@ -174,7 +204,7 @@ class Lanes:
 
         It can LEAVE the root: what gets indexed is a link's TARGET, so
         `docs/leak.md -> C:/secrets/x.md` pulls foreign, possibly secret
-        content into the index. `_within` against the root the file was
+        content into the index. Testing against the root the file was
         ENUMERATED from also keeps attribution honest — a link into another
         repo is that repo's file, and its own enumeration finds it under its
         own name.
@@ -191,11 +221,12 @@ class Lanes:
         Lane and project stay with the ENUMERATION: it knows the on-disk
         spelling of the project name, which the case-folded canonical path no
         longer carries."""
-        c = canonical(path)
-        if not self._within(root, c):
+        real = os.path.realpath(path)       # once per file: it is most of a rescan's cost
+        c = folded(real)
+        if self._rel_parts(c, root) is None:
             logger.warning("skipping %s: resolves to %s, outside %s", path, c, root)
             return None
-        member = self.resolve(c)
+        member = self._resolved(real)
         if member is None or member.lane != lane:
             logger.warning("skipping %s: %s is not a member of the %s lane", path, c, lane)
             return None
@@ -207,11 +238,8 @@ class Lanes:
         if not self.repos_dir.exists():
             return out
         for project_dir in sorted(self.repos_dir.iterdir()):
-            if not project_dir.is_dir() or project_dir.name.startswith("."):
+            if not project_dir.is_dir() or project_dir.name.startswith(".") or _is_link(project_dir, self._repos_real):
                 continue
-            if os.path.normcase(os.path.realpath(project_dir)) != os.path.normcase(
-                    os.path.join(self._repos_real, project_dir.name)):
-                continue    # junction/symlink: the real dir is enumerated under its own name (or is outside repos)
             project = project_dir.name
             if not self.in_scope(project):
                 self.skipped_projects += 1
@@ -233,7 +261,7 @@ class Lanes:
         return by_canonical_path(out)
 
     def ensure_dirs(self):
-        (self.mainframe_dir / "captures").mkdir(parents=True, exist_ok=True)
+        self.captures.mkdir(parents=True, exist_ok=True)
 
     def watch_roots(self) -> list:
         """The directories the watcher observes recursively. With an
@@ -245,15 +273,13 @@ class Lanes:
         roots = []
         if self.include_projects:
             try:
-                roots = [d for d in sorted(self.repos_dir.iterdir())
-                         if d.is_dir() and not d.name.startswith(".") and self.in_scope(d.name)]
+                roots = [d for d in sorted(self.repos_dir.iterdir()) if d.is_dir() and self._covers(d.name)]
             except OSError:
-                roots = []
+                pass
         elif self.repos_dir.exists():
             roots = [self.repos_dir]
-        captures = self.mainframe_dir / "captures"
-        if captures.exists():
-            roots.append(captures)
+        if self.captures.exists():
+            roots.append(self.captures)
         return roots
 
     # ---- watcher predicates (pure string; no realpath, no stat) ----
@@ -285,18 +311,7 @@ class Lanes:
         the path is a file): everything it admits is resolved authoritatively
         by the pipeline, which no-ops a non-member and turns a vanished ledger
         path into a delete."""
-        p = str(path).replace("\\", "/")
-        rel = self._rel_parts(p, self._captures_real)
-        if rel is not None:
-            return (len(rel) == 2 and bool(SAFE_NAME_RE.match(rel[0]))
-                    and rel[1].lower().endswith(".md"))
-        rel = self._rel_parts(p, self._repos_real)
-        if rel is None or len(rel) < 2:
-            return False
-        project = rel[0]
-        if project.startswith(".") or not self.in_scope(project):
-            return False
-        return self._classify(rel[1:-1], rel[-1])
+        return self._member(str(path).replace("\\", "/")) is not None
 
     def dir_matters(self, path) -> bool:
         """Should a DIRECTORY event on this path trigger a reconciling rescan?
@@ -328,75 +343,30 @@ class Lanes:
             return False
         if not rel:
             return True
-        project = rel[0]
-        if project.startswith(".") or not self.in_scope(project):
+        if not self._covers(rel[0]):
             return False
         low = [d.lower() for d in rel[1:]]
-        if any(d in _SKIP_DIRS_L for d in low):
-            return False
-        if any(a == "research" and b == "sessions" for a, b in zip(low, low[1:])):
-            return False
-        if not low:
-            return True                        # the project dir itself
-        return any(d in _KNOWLEDGE_DIRS_L for d in low)
-
-    def resolve(self, path):
-        """Lane membership for ONE path — same rule as the enumerators."""
-        real = Path(os.path.realpath(path))                     # on-disk spelling, symlinks resolved
-        if not real.is_file():
-            return None
-        c = canonical(real)
-        try:
-            rel = real.relative_to(Path(self._captures_real))
-        except ValueError:
-            rel = None
-        if rel is not None:
-            if len(rel.parts) == 2 and SAFE_NAME_RE.match(rel.parts[0]) and rel.parts[1].lower().endswith(".md"):
-                return LaneFile(c, CAPTURE_LANE, rel.parts[0])
-            return None
-        try:
-            rel = real.relative_to(Path(self._repos_real))
-        except ValueError:
-            return None
-        if len(rel.parts) < 2:
-            return None
-        project = rel.parts[0]
-        if project.startswith(".") or not self.in_scope(project):
-            return None
-        if self._classify(rel.parts[1:-1], rel.parts[-1]):
-            return LaneFile(c, KNOWLEDGE_LANE, project)
-        return None
+        return not low or _in_knowledge(low)      # the project dir itself, or a knowledge subtree
 
     # ---- capture ----
 
     def capture_dir(self, project: str) -> Path:
-        return self.mainframe_dir / "captures" / safe_name(project)
-
-    def quarantine_dir(self, project: str) -> Path:
-        return self.capture_dir(project) / QUARANTINE
+        return self.captures / safe_name(project)
 
     def overflow_dir(self, project: str) -> Path:
         return self.capture_dir(project) / OVERFLOW
 
-    def capture_files(self, project: str | None = None) -> list:
-        if project is not None:
-            safe_name(project)
-        root = self.mainframe_dir / "captures"
-        if not root.exists():
+    def capture_files(self) -> list:
+        if not self.captures.exists():
             return []
-        projects = [project] if project else sorted(p.name for p in root.iterdir() if p.is_dir() and SAFE_NAME_RE.match(p.name))
         out = []
-        for proj in projects:
-            d = root / proj
-            if not d.is_dir():
+        for d in sorted(self.captures.iterdir()):
+            if not d.is_dir() or not SAFE_NAME_RE.match(d.name) or _is_link(d, self._captures_real):
                 continue
-            if os.path.normcase(os.path.realpath(d)) != os.path.normcase(
-                    os.path.join(self._captures_real, proj)):
-                continue    # junction/symlink: not enumerated here
             project_root = canonical(d)
             # top level only, case-insensitive .md (POSIX glob is case-sensitive): quarantine/overflow excluded
             for f in sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() == ".md"):
-                lf = self._contained(f, project_root, CAPTURE_LANE, proj)
+                lf = self._contained(f, project_root, CAPTURE_LANE, d.name)
                 if lf is not None:
                     out.append(lf)
         return by_canonical_path(out)
