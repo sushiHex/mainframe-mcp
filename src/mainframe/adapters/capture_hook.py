@@ -37,6 +37,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from mainframe.config import DEFAULTS, load_config
+from mainframe.distill import CHILD_ENV
 from mainframe.memory.capture import write_capture
 from mainframe.memory.frontmatter import split
 from mainframe.memory.lanes import ADHOC_PROJECT, OVERFLOW, SAFE_NAME_RE, Lanes
@@ -271,6 +272,8 @@ def capture_segment(config: dict, event: dict, now: datetime | None = None) -> d
     cap, lanes, now = config["capture"], Lanes(config), now or datetime.now()
     sid = re.sub(r"[^A-Za-z0-9-]", "", str(event.get("session_id") or ""))
     out = {"decision": "skip", "project": "", "session_id": sid[:8]}
+    if os.environ.get(CHILD_ENV):
+        return dict(out, reason="distiller run")
     transcript = str(event.get("transcript_path") or "")
     if not transcript or not Path(transcript).is_file():
         return dict(out, reason="no transcript")
