@@ -102,6 +102,7 @@ def test_a_moved_ancestor_takes_its_documents_out_of_the_index(cfg, store, tmp_p
         assert wait_for(lambda: _peek(seen), DEADLINE_SECONDS), "the move never reached the invalidation"
     finally:
         w.stop()
+    assert seen.full is False                    # an index job is enough
     pipe.index(seen.take_paths())
     assert set(store.ledger()) == {canonical(kept)}
 

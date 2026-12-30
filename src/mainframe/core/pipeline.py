@@ -79,7 +79,7 @@ class IndexPipeline:
         self._contextualizer = None
         self._ledger: dict | None = None   # {doc_path: file_hash}; see _ledger_view()
         self.ledger_degraded = False       # True while the scan is failing: nothing may be pruned
-        self._holding: set = set()         # every directory above a ledger entry; see holds_documents()
+        self._holding: set = set()         # every directory above a document; see holds_documents()
         self._last_optimize = float("-inf")
 
     def _ctx(self):
@@ -116,10 +116,10 @@ class IndexPipeline:
     # ---- public ----
 
     def holds_documents(self, path) -> bool:
-        """Does the index hold documents below this directory? The watcher asks
-        about one that is already gone, from its own thread, so this reads the
-        spelling and a set that only grows: a directory that has emptied since
-        costs one job that finds nothing."""
+        """Does the index hold documents below this directory, or is it about
+        to? The watcher asks about one that is already gone, from its own
+        thread, so this reads the spelling and a set that only grows: a
+        directory that has emptied since costs one job that finds nothing."""
         return folded(str(path)) in self._holding
 
     def index(self, paths) -> IndexRunResult:
@@ -129,12 +129,13 @@ class IndexPipeline:
             lf = self.lanes.resolve(c)
             if lf is not None:
                 todo.append(lf)
-            elif not Path(c).is_file():
+            else:
                 gone.append(c)
         self.empty_paths.difference_update(gone)
         deleted = [c for c in gone if c in ledger]
         # A directory moved or recycled as a whole is ONE event, so its path
-        # stands for everything the ledger holds below it.
+        # stands for everything the ledger holds below it. Whatever is still
+        # there, `_run_batch` keeps.
         below = tuple(c + "/" for c in gone if c in self._holding)
         if below:
             deleted += [p for p in ledger if p.startswith(below)]
@@ -293,6 +294,9 @@ class IndexPipeline:
         todo = sorted(todo, key=lambda f: f.path)
         deleted = sorted(set(deleted))
         rep.files = len(todo)
+        # Before anything is read: a directory can leave while its documents are
+        # embedded, and its one event must not find it unknown.
+        self._holding.update(d for lf in todo for d in _directories(lf.path))
         for chunk, dels in zip_longest(_chunks(todo, self.batch_cap), _chunks(deleted, self.batch_cap), fillvalue=[]):
             self._run_batch(chunk, dels, ledger, rep, force)
             rep.batches += 1
@@ -367,14 +371,17 @@ class IndexPipeline:
         deleted_ids = [doc_id(p) for p in deleted_paths]
         upserted = 0
         if docs or deleted_ids:
-            res = self.store.upsert_batch(docs, deleted_ids)
+            try:
+                res = self.store.upsert_batch(docs, deleted_ids)
+            except Exception:
+                self._ledger = None     # part of it may have landed: ask the table
+                raise
             upserted = res.upserted_rows
             rep.upserted_rows += upserted
             rep.deleted_docs += res.deleted_docs
             for d in docs:
                 if d.rows:
                     ledger[d.doc_path] = d.rows[0]["file_hash"]
-                    self._holding.update(_directories(d.doc_path))
                 else:
                     ledger.pop(d.doc_path, None)
             for p in deleted_paths:

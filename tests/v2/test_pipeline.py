@@ -107,14 +107,56 @@ def test_a_document_that_is_back_is_not_deleted(cfg, store, tmp_path, monkeypatc
     assert set(store.ledger()) == {canonical(doc)}
 
 
-def test_an_empty_directory_in_the_place_of_a_full_one_keeps_nothing(cfg, store, tmp_path):
+@pytest.mark.parametrize("replace", [Path.mkdir, Path.touch], ids=["directory", "file"])
+def test_what_takes_the_place_of_a_full_directory_keeps_nothing(cfg, store, tmp_path, replace):
     docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
     write_md(docs / "old" / "a.md", "# a\n\nalpha.\n")
     pipe = _pipe(cfg, store, tmp_path)
     pipe.rescan()
     shutil.move(str(docs / "old"), str(tmp_path / "elsewhere"))
-    (docs / "old").mkdir()
+    replace(docs / "old")
     assert pipe.index([str(docs / "old")]).deleted_docs == 1 and store.ledger() == {}
+
+
+def test_a_directory_that_leaves_while_its_first_document_is_embedded(cfg, store, tmp_path, monkeypatch):
+    """Its one event arrives before the rows do. Dropped as "holds nothing", it
+    would leave rows for a document that is gone."""
+    packages = Path(cfg["paths"]["repos_dir"]) / "p" / "packages"
+    doc = write_md(packages / "x" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    invoke, known = pipe.models.invoke, []
+
+    def leaves_meanwhile(role, fn):
+        shutil.move(str(packages), str(tmp_path / "elsewhere"))
+        known.append(pipe.holds_documents(str(packages)))       # what the watcher asks now
+        return invoke(role, fn)
+
+    monkeypatch.setattr(pipe.models, "invoke", leaves_meanwhile)
+    assert pipe.index([str(doc)]).upserted_rows == 1 and known == [True]
+    assert pipe.index([str(packages)]).deleted_docs == 1 and store.ledger() == {}
+
+
+def test_after_a_write_that_failed_halfway_the_ledger_is_read_again(cfg, store, tmp_path, monkeypatch):
+    """The rows are merged and THEN the deletions run. When those fail, the
+    ledger in memory does not know the rows that did land."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    old = write_md(docs / "old.md", "# old\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    old.unlink()
+    new = write_md(docs / "new.md", "# new\n\nbeta.\n")
+    upsert = store.upsert_batch
+
+    def fails_halfway(rows, deleted):
+        upsert(rows, [])
+        raise RuntimeError("the delete failed")
+
+    monkeypatch.setattr(store, "upsert_batch", fails_halfway)
+    with pytest.raises(RuntimeError):
+        pipe.index([str(old), str(new)])
+    monkeypatch.setattr(store, "upsert_batch", upsert)
+    new.unlink()
+    assert pipe.index([str(old), str(new)]).deleted_docs == 2 and store.ledger() == {}
 
 
 def test_the_pipeline_knows_the_directories_above_its_documents(cfg, store, tmp_path):
@@ -136,7 +178,7 @@ def test_a_reason_that_optimize_does_not_clear_is_not_retried_by_every_change(cf
     docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
     pipe = _pipe(cfg, store, tmp_path)
     attempts = []
-    monkeypatch.setattr(store, "optimize", lambda: attempts.append(1) and False)
+    monkeypatch.setattr(store, "optimize", lambda: attempts.append(1) or False)
     for i in range(4):
         pipe.index([str(write_md(docs / f"{i}.md", f"# {i}\n\ntext {i}.\n"))])
         pipe.optimize_if_due()

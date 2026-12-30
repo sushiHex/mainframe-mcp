@@ -621,14 +621,14 @@ class Store:
 
         # THE POOL IS VECTOR-SELECTED AND KEYWORD-BACKSTOPPED, BY MEASUREMENT.
         #
-        # A keyword-only hit starts below EVERY vector hit, so within one tier it
-        # fills only the room the vector branch leaves. The tier boost comes
-        # after that, so a hit from a preferred tier can take one of the last
-        # places from a tier below it; with the shipped tiers most full pools
-        # hold a few. Ranking them strictly last was measured on the same 49
-        # queries and lost 0.023 composite, so the order stands. `search` is
-        # semantic with a keyword backstop, not a hybrid merge. The two tests
-        # named `test_keyword_hits_*` pin that for one tier.
+        # A keyword-only hit starts below EVERY vector hit, so among equals it
+        # fills only the room the vector branch leaves. The tier and recency
+        # factors come after that, so a preferred one can take one of the last
+        # places; with the shipped tiers most full pools hold a few. Ranking
+        # them strictly last was measured on 49 queries and lost 0.023
+        # composite, so the order stands. `search` is semantic with a keyword
+        # backstop, not a hybrid merge. The two tests named
+        # `test_keyword_hits_*` pin that for one tier.
         #
         # Admitting keyword-only candidates was measured on a frozen index
         # (issue #40: 49 queries, one corpus for every arm, baseline reproduced
