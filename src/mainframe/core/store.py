@@ -24,6 +24,7 @@
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -40,9 +41,9 @@ logger = logging.getLogger(__name__)
 TABLE = "chunks"
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 
-# How far below the worst vector hit a keyword-only candidate sits. Any value
-# above 1.0 has the same effect - it is a PRIORITY, not a tuning parameter, and
-# the number it multiplies is a distance rather than a relevance score.
+# How far below the worst vector hit a keyword-only candidate starts. The tier
+# boost is applied afterwards, so the value matters: one well-boosted tier can
+# still pass the last hits of another (`Store.search` says why it may).
 _BACKSTOP = 1.01
 
 # Default search: all knowledge, plus captures an author published by kind.
@@ -85,6 +86,29 @@ class IndexStaleError(RuntimeError):
 class BatchResult:
     upserted_rows: int
     deleted_docs: int
+
+
+def optimize_due(health: dict, config: dict) -> bool:
+    """Is an optimize worth what it writes? `health` is `Store.index_health()`.
+
+    An optimize rewrites the table whatever changed: about half a gigabyte for a
+    five-row edit at 93,000 rows. Waiting costs no answer, because vector search
+    is exact and keyword search also scans the rows its index does not hold yet.
+    So one is due only when
+
+    - an index is missing or a keyword query has failed: `optimize` repairs both;
+    - every search visits more than `optimize_fragments` fragments;
+    - more than `optimize_versions` versions have outlived the cleanup window. A
+      younger version survives any optimize, so counting it would ask for one
+      after another."""
+    if not health["keyword_search"]["ok"]:
+        return True
+    if health["rows"] < 0:
+        return False                    # the probe failed: nothing else is known
+    indexed = {column for i in health["indexes"] for column in i["columns"]}
+    return ((health["rows"] > 0 and not {"text", "chunk_key"} <= indexed)
+            or health["fragments"] > int(config["index"].get("optimize_fragments", 10))
+            or health["expired_versions"] > int(config["index"].get("optimize_versions", 20)))
 
 
 class Store:
@@ -597,11 +621,14 @@ class Store:
 
         # THE POOL IS VECTOR-SELECTED AND KEYWORD-BACKSTOPPED, BY MEASUREMENT.
         #
-        # Keyword hits are ranked below EVERY vector hit, so they fill only the
-        # room the vector branch leaves - and on a corpus large enough for that
-        # branch to return a full pool, the room is none. `search` is semantic
-        # with a keyword backstop, not a hybrid merge. The two tests named
-        # `test_keyword_hits_*` pin both halves of that sentence.
+        # A keyword-only hit starts below EVERY vector hit, so among equals it
+        # fills only the room the vector branch leaves. The tier and recency
+        # factors come after that, so a preferred one can take one of the last
+        # places; with the shipped tiers most full pools hold a few. Ranking
+        # them strictly last was measured on 49 queries and lost 0.023
+        # composite, so the order stands. `search` is semantic with a keyword
+        # backstop, not a hybrid merge. The two tests named
+        # `test_keyword_hits_*` pin that for one tier.
         #
         # Admitting keyword-only candidates was measured on a frozen index
         # (issue #40: 49 queries, one corpus for every arm, baseline reproduced
@@ -658,16 +685,22 @@ class Store:
     def index_health(self) -> dict:
         tbl = self.table
         if tbl is None:
-            return {"fragments": 0, "versions": 0, "rows": 0, "indexes": [],
+            return {"fragments": 0, "versions": 0, "expired_versions": 0, "rows": 0, "indexes": [],
                     "keyword_search": self.keyword_search}
         try:
             ds = tbl.to_lance()
             indexes = [{"columns": list(getattr(i, "columns", [])), "type": str(getattr(i, "index_type", ""))}
                        for i in tbl.list_indices()]
-            return {"fragments": len(ds.get_fragments()), "versions": len(tbl.list_versions()),
+            versions = sorted(tbl.list_versions(), key=lambda v: v["version"])
+            # Elapsed time, as cleanup counts it. The timestamps are naive LOCAL
+            # ones: compared as such, an hour comes or goes with the clocks.
+            cutoff = time.time() - self.cleanup.total_seconds()
+            return {"fragments": len(ds.get_fragments()), "versions": len(versions),
+                    # Not the newest: it is the table, however old it is.
+                    "expired_versions": sum(v["timestamp"].timestamp() < cutoff for v in versions[:-1]),
                     "rows": ds.count_rows(), "indexes": indexes,
                     "keyword_search": self.keyword_search}
         except Exception as e:
             logger.warning(f"index_health failed: {e}")
-            return {"fragments": -1, "versions": -1, "rows": -1, "indexes": [],
+            return {"fragments": -1, "versions": -1, "expired_versions": -1, "rows": -1, "indexes": [],
                     "keyword_search": self.keyword_search}

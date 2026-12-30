@@ -192,7 +192,7 @@ def call_in_thread(**kw):
     return t, box
 
 
-@pytest.mark.parametrize("prompt", ["p", "y" * (5 * 1024 * 1024)])
+@pytest.mark.parametrize("prompt", ["p", "y" * (5 * 1024 * 1024)], ids=["small", "5 MB"])
 def test_cancel_during_a_call_returns_cancelled_promptly(tmp_path, monkeypatch, prompt):
     """The large prompt is never read by the child: cancel works while the
     stdin write is blocked."""

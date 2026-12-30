@@ -1,9 +1,11 @@
 import logging
+from datetime import datetime, timedelta
+
 import pytest
 
 from mainframe.core.paths import chunk_key, doc_id
 from mainframe.core.indexer import DocRows
-from mainframe.core.store import Store
+from mainframe.core.store import Store, optimize_due
 from v2.helpers import _rows
 
 
@@ -148,6 +150,70 @@ def test_index_health_reports_index_presence(store, fake_embedder):
     assert store.optimize() is True
     cols = sorted(tuple(i["columns"]) for i in store.index_health()["indexes"])
     assert cols == [("chunk_key",), ("text",)]
+
+
+def test_optimize_is_due_only_for_what_it_can_fix(cfg, store, fake_embedder):
+    cfg["index"].update(optimize_fragments=10, optimize_versions=20)
+
+    def due(**kw):
+        return optimize_due({**store.index_health(), **kw}, cfg)
+
+    assert not due()                                                # no rows, nothing to index
+    store.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/a.md", ["alpha"])])
+    assert due()                                                    # rows without an index
+    store.optimize()
+    assert not due()
+    assert due(fragments=11) and not due(fragments=10)
+    assert due(expired_versions=21) and not due(expired_versions=20, versions=500)
+    assert due(keyword_search={"ok": False, "error": "boom"})
+    assert not due(rows=-1, indexes=[])                             # the probe failed ...
+    assert due(rows=-1, indexes=[], keyword_search={"ok": False, "error": "boom"})      # ... but this is known
+
+
+def test_only_versions_past_the_cleanup_window_are_expired(store, fake_embedder):
+    for text in ("one", "two", "three"):
+        store.upsert_batch([_rows(fake_embedder, "c:/r/p/docs/a.md", [text])])
+    h = store.index_health()
+    assert h["versions"] >= 3 and h["expired_versions"] == 0
+    store.cleanup = timedelta(0)
+    assert store.index_health()["expired_versions"] == h["versions"] - 1      # the newest IS the table
+
+
+def test_the_age_of_a_version_is_elapsed_time_and_the_newest_is_the_highest(store, monkeypatch):
+    """LanceDB gives naive LOCAL times. On the day the clocks go forward, 90
+    minutes read as 150 on the wall, and cleanup counts the 90."""
+    now = 1_800_000_000.0
+
+    class Wall(datetime):
+        """A local time whose reading is an hour ahead of what has elapsed."""
+        def __new__(cls, minutes_ago):
+            self = super().__new__(cls, 2027, 3, 14)
+            self.minutes_ago = minutes_ago
+            return self
+
+        def timestamp(self):
+            return now - self.minutes_ago * 60
+
+    class Table:
+        def list_versions(self):
+            return [{"version": v, "timestamp": Wall(m)} for v, m in ((9, 600), (7, 121), (8, 90))]
+
+        def to_lance(self):
+            return self
+
+        def get_fragments(self):
+            return []
+
+        def list_indices(self):
+            return []
+
+        def count_rows(self):
+            return 1
+
+    monkeypatch.setattr("mainframe.core.store.time.time", lambda: now)
+    monkeypatch.setattr(store, "table", Table())
+    store.cleanup = timedelta(hours=2)
+    assert store.index_health()["expired_versions"] == 1                      # 7; not 8, and not 9, the table
 
 
 class _Branch:

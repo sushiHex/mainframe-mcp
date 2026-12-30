@@ -60,6 +60,18 @@ def auth_headers(config) -> dict:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+def http_client(config, timeout: float = 600, **kwargs):
+    """An `httpx.Client` for the daemon. It only ever speaks plain HTTP to
+    loopback, so it ignores the environment's proxies, which would be sent the
+    token, and trusts no certificate authority: reading the CA bundle took
+    longer than the request."""
+    import ssl          # neither is at the top: `mainframe hook` imports this module and never speaks HTTP
+
+    import httpx
+    return httpx.Client(timeout=timeout, headers=auth_headers(config), trust_env=False,
+                        verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), **kwargs)
+
+
 def probe(config, http) -> dict | None:
     """The discovery record of a daemon that is REALLY running, else None.
 

@@ -121,7 +121,7 @@ def daemon_session(config, log_path, timeout):
     failed = False
     nonce = secrets.token_hex(16)
     with log_path.open("w", encoding="utf-8") as log, \
-            contextlib.closing(httpx.Client(timeout=3, trust_env=False)) as prober:
+            contextlib.closing(discovery.http_client(config, timeout=3)) as prober:
         process = subprocess.Popen([sys.executable, "-u", "-m", "mainframe.adapters.validation", nonce],
                                    cwd=log_path.parent, env=env, stdout=log, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -132,8 +132,8 @@ def daemon_session(config, log_path, timeout):
                 # Windows venv launchers can run Python in a second process.
                 # Only this launch knows the nonce; Popen.pid need not match.
                 if info and info["nonce"] == nonce:
-                    client = httpx.Client(base_url=discovery.base_url(info), headers=discovery.auth_headers(config),
-                                          timeout=min(timeout, 600), trust_env=False)
+                    client = discovery.http_client(config, timeout=min(timeout, 600),
+                                                   base_url=discovery.base_url(info))
                 return client
 
             wait_for(ready, min(timeout, 120), alive=lambda: process.poll() is None)

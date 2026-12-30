@@ -60,6 +60,175 @@ def test_index_ignores_unresolvable_and_reports_failures(cfg, store, tmp_path):
     assert store.count_rows() == 0
 
 
+def test_a_directory_that_is_gone_takes_its_documents_with_it(cfg, store, tmp_path):
+    """One event names the directory and none names its files, so the path
+    stands for everything the ledger holds below it, and for nothing beside it."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    for name in ("old/a.md", "old/deep/b.md", "older/c.md", "d.md"):
+        write_md(docs / name, f"# {name}\n\ntext of {name}.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    assert pipe.rescan().upserted_rows == 4
+    shutil.move(str(docs / "old"), str(tmp_path / "elsewhere"))
+    assert pipe.index([str(docs / "old")]).deleted_docs == 2
+    assert sorted(Path(p).name for p in store.ledger()) == ["c.md", "d.md"]
+
+
+def test_events_from_a_root_that_is_gone_delete_nothing_but_captures(cfg, store, tmp_path):
+    """An unmounted drive or a renamed root reports its files as deleted. The
+    rescan already refused to believe it; the event path did not."""
+    pipe, cap, doc = _retractable(cfg, store, tmp_path)
+    cap.unlink()
+    shutil.rmtree(cfg["paths"]["repos_dir"])
+    for gone in (str(doc), cfg["paths"]["repos_dir"]):          # its files, or the root itself
+        rep = pipe.index([gone])
+        assert rep.prune_skipped is True and rep.deleted_docs == 0
+    assert pipe.index([str(cap)]).deleted_docs == 1
+    assert set(store.ledger()) == {canonical(doc)}
+
+
+def test_a_document_that_is_back_is_not_deleted(cfg, store, tmp_path, monkeypatch):
+    """A drive that drops out and returns between noticing the absence and
+    writing: the root is there again when asked, and so is the document."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    doc = write_md(docs / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    away = tmp_path / "away"
+    run = pipe._run
+
+    def returns_first(*a, **kw):
+        shutil.move(str(away), str(docs))
+        return run(*a, **kw)
+
+    monkeypatch.setattr(pipe, "_run", returns_first)
+    for path in (doc, docs):                    # the file's event, or its directory's
+        shutil.move(str(docs), str(away))
+        assert pipe.index([str(path)]).deleted_docs == 0
+    assert set(store.ledger()) == {canonical(doc)}
+
+
+@pytest.mark.parametrize("replace", [Path.mkdir, Path.touch], ids=["directory", "file"])
+def test_what_takes_the_place_of_a_full_directory_keeps_nothing(cfg, store, tmp_path, replace):
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    write_md(docs / "old" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    shutil.move(str(docs / "old"), str(tmp_path / "elsewhere"))
+    replace(docs / "old")
+    assert pipe.index([str(docs / "old")]).deleted_docs == 1 and store.ledger() == {}
+
+
+def test_a_directory_that_leaves_while_its_first_document_is_embedded(cfg, store, tmp_path, monkeypatch):
+    """Its one event arrives before the rows do. Dropped as "holds nothing", it
+    would leave rows for a document that is gone."""
+    packages = Path(cfg["paths"]["repos_dir"]) / "p" / "packages"
+    doc = write_md(packages / "x" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    invoke, known = pipe.models.invoke, []
+
+    def leaves_meanwhile(role, fn):
+        shutil.move(str(packages), str(tmp_path / "elsewhere"))
+        known.append(pipe.holds_documents(str(packages)))       # what the watcher asks now
+        return invoke(role, fn)
+
+    monkeypatch.setattr(pipe.models, "invoke", leaves_meanwhile)
+    assert pipe.index([str(doc)]).upserted_rows == 1 and known == [True]
+    assert pipe.index([str(packages)]).deleted_docs == 1 and store.ledger() == {}
+
+
+def test_after_a_write_that_failed_halfway_the_ledger_is_read_again(cfg, store, tmp_path, monkeypatch):
+    """The rows are merged and THEN the deletions run. When those fail, the
+    ledger in memory does not know the rows that did land."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    old = write_md(docs / "old.md", "# old\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    old.unlink()
+    new = write_md(docs / "new.md", "# new\n\nbeta.\n")
+    upsert = store.upsert_batch
+
+    def fails_halfway(rows, deleted):
+        upsert(rows, [])
+        raise RuntimeError("the delete failed")
+
+    monkeypatch.setattr(store, "upsert_batch", fails_halfway)
+    with pytest.raises(RuntimeError):
+        pipe.index([str(old), str(new)])
+    monkeypatch.setattr(store, "upsert_batch", upsert)
+    new.unlink()
+    assert pipe.index([str(old), str(new)]).deleted_docs == 2 and store.ledger() == {}
+
+
+def test_the_pipeline_knows_the_directories_above_its_documents(cfg, store, tmp_path):
+    """From the spelling alone: the directory in question is already gone."""
+    project = Path(cfg["paths"]["repos_dir"]) / "p"
+    first = write_md(project / "packages" / "x" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    assert not pipe.holds_documents(str(project))
+    pipe.index([str(first)])
+    assert pipe.holds_documents(str(project / "packages")) and pipe.holds_documents(str(first.parent))
+    assert not pipe.holds_documents(str(project / "src")) and not pipe.holds_documents(str(first))
+    again = _pipe(cfg, store, tmp_path)         # a restart reads them from the ledger
+    again.index([])
+    assert again.holds_documents(str(project / "packages"))
+
+
+def test_a_reason_that_optimize_does_not_clear_is_not_retried_by_every_change(cfg, store, tmp_path, monkeypatch):
+    """The change and the clock share one cooldown, and a failed attempt counts."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    pipe = _pipe(cfg, store, tmp_path)
+    attempts = []
+    monkeypatch.setattr(store, "optimize", lambda: attempts.append(1) or False)
+    for i in range(4):
+        pipe.index([str(write_md(docs / f"{i}.md", f"# {i}\n\ntext {i}.\n"))])
+        pipe.optimize_if_due()
+    assert len(attempts) == 1 and pipe.events.count("optimize.failed") == 1
+    cfg["index"]["optimize_cooldown_seconds"] = 0
+    pipe.optimize_if_due()
+    assert len(attempts) == 2
+    cfg["index"]["optimize_cooldown_seconds"] = 900
+    pipe.optimize()                             # asked for by hand: never paced
+    assert len(attempts) == 3
+
+
+def test_a_rebuild_builds_its_indexes_whatever_the_cooldown_says(cfg, store, tmp_path):
+    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    pipe.rebuild()
+    assert {tuple(i["columns"]) for i in store.index_health()["indexes"]} == {("text",), ("chunk_key",)}
+
+
+def test_a_small_change_does_not_rewrite_the_table(cfg, store, tmp_path):
+    """An optimize costs the size of the table, not of the change. The first
+    run builds the indexes; after it, one is due once per `optimize_fragments`
+    changes, and what is not in the keyword index yet is still found."""
+    cfg["index"].update(optimize_fragments=4, optimize_cooldown_seconds=0)
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    write_md(docs / "first.md", "# first\n\nalpha text.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    assert pipe.events.count("optimize.done") == 1
+    assert {tuple(i["columns"]) for i in store.index_health()["indexes"]} == {("text",), ("chunk_key",)}
+    for i in range(3):
+        pipe.index([str(write_md(docs / f"{i}.md", f"# {i}\n\nzanzibar{i} text.\n"))])
+    assert pipe.events.count("optimize.done") == 1
+    hits = store.table.search("zanzibar2", query_type="fts").to_list()
+    assert [Path(h["doc_path"]).name for h in hits] == ["2.md"]
+    pipe.index([str(write_md(docs / "last.md", "# last\n\nomega text.\n"))])
+    assert pipe.events.count("optimize.done") == 2 and store.index_health()["fragments"] <= 2
+
+
+def test_a_batch_in_which_nothing_happened_is_not_an_event(cfg, store, tmp_path):
+    """A rescan of 5,900 unchanged files wrote 30 of them, and pushed every
+    failure out of the recent ones."""
+    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    pipe.rescan()
+    assert pipe.events.count("index.rescan") == 2 and pipe.events.count("index.batch") == 1
+
+
 def test_failures_are_attributed_to_their_batch(cfg, store, tmp_path, monkeypatch):
     # Three files, one failure in the MIDDLE batch — this discriminates a
     # per-batch slice (rep.failed[failed_before:]) from the full rep.failed

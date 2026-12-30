@@ -272,7 +272,7 @@ class Distiller:
                 live[sid] = bound[0]
             if sid not in self._ambiguous:
                 self._ambiguous.add(sid)
-                self._emit("distill.ambiguous", None, session=sid, copies=len(places), bound=bool(bound))
+                self.events.emit("distill.ambiguous", None, session=sid, copies=len(places), bound=bool(bound))
         return live
 
     def _ask(self, model: str, prompt: str) -> dict:
@@ -361,7 +361,7 @@ class Distiller:
                 s = session.Session(self.sessions_root / sid, {}, None, blocked=f"unreadable: {type(e).__name__}")
             self._sessions[sid] = s
             if s.blocked:            # its own values failed validation: only the directory's name is reported
-                self._emit("distill.blocked", None, session=sid, reason=s.blocked)
+                self.events.emit("distill.blocked", None, session=sid, reason=s.blocked)
         self._hydrated = True
         self._publish()
 
@@ -370,27 +370,27 @@ class Distiller:
             self._failures.pop(sid, None)
             self._deadline.pop(sid, None)
         if o.kind == "step":
-            self._emit("distill.step", project, session=sid, summary=o.summary,
+            self.events.emit("distill.step", project, session=sid, summary=o.summary,
                        live=len(s.state["accepted"]), pending=len(s.state["pending"]))
         elif o.kind == "failed" and o.category == "budget" and not o.summary:
             self._suspend()                   # refused before any call: the budget's fault, not the session's
         elif o.kind == "failed" and o.category == "orphan":
             self._halted = self._last_error = "orphan"
             logger.warning("distiller halted: a call's process tree could not be confirmed gone")
-            self._emit("distill.orphan", project, session=sid, summary=o.summary)
+            self.events.emit("distill.orphan", project, session=sid, summary=o.summary)
         elif o.kind == "failed":
             # retry_cooldown floors at 60 s even for 0 failures: only a real streak cools down.
             n = self._failures[sid] = self._failures.get(sid, 0) + 1
             self._deadline[sid] = self._clock() + retry_cooldown(n)
             self._last_error = o.category
-            self._emit("distill.failed", project, session=sid, category=o.category, summary=o.summary,
+            self.events.emit("distill.failed", project, session=sid, category=o.category, summary=o.summary,
                        failures=n)
         elif o.kind == "exhausted":
             self._suspend()
         elif o.kind == "changed":
-            self._emit("distill.changed", project, session=sid, steps=s.meta.get("steps"))
+            self.events.emit("distill.changed", project, session=sid, steps=s.meta.get("steps"))
         elif o.kind == "blocked":
-            self._emit("distill.blocked", project, session=sid, reason=o.category)
+            self.events.emit("distill.blocked", project, session=sid, reason=o.category)
 
     def _suspend(self):
         if self.budget.fault:                 # unreadable or unwritable: someone must look
@@ -399,14 +399,8 @@ class Distiller:
         today = self.budget.today()
         if self._suspended_on != today:
             self._suspended_on = today
-            self._emit("distill.budget", None, day=today.isoformat(), limit=self.budget.limit,
+            self.events.emit("distill.budget", None, day=today.isoformat(), limit=self.budget.limit,
                        remaining=self.budget.remaining(), clock_skew=self.budget.clock_skew)
-
-    def _emit(self, kind: str, project, **detail):
-        try:
-            self.events.emit(kind, project=project, **detail)
-        except Exception as e:
-            logger.warning("distiller event %s not recorded: %s", kind, type(e).__name__)
 
     # ---- take-up ----
 

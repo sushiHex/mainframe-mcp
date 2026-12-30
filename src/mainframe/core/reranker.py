@@ -11,15 +11,12 @@ Two scoring backends:
 v2 uses one shared reranker instruction across query categories.
 """
 
-import io
 import logging
-import os
-import sys
-import warnings
 
 import torch
 from sentence_transformers import CrossEncoder
 
+from mainframe.core.device import empty_cuda_cache
 from mainframe.core.qwen import qwen3_pair_text, tokenize_with_suffix
 
 logger = logging.getLogger(__name__)
@@ -61,7 +58,6 @@ class Reranker:
         self.model_name = cfg["model"]
         self.enabled = cfg.get("enabled", True)
         self.heading_inject = cfg.get("heading_inject", False)
-        self.default_top_k = config["search"].get("rerank_top_k", 5)
 
         if not self.enabled:
             logger.info("Reranker disabled in config.")
@@ -74,21 +70,11 @@ class Reranker:
         self.quantize = cfg.get("quantize", False)  # qwen3-logit only: opt-in NF4 on CUDA
 
         logger.info(f"Loading reranker {self.model_name} ({self._backend}) on {device}...")
-        old_stdout, old_stderr = sys.stdout, sys.stderr
-        os.environ["TRANSFORMERS_VERBOSITY"] = "error"
-        warnings.filterwarnings("ignore")
-        try:
-            sys.stdout = io.StringIO()
-            sys.stderr = io.StringIO()
-            if self._backend == "qwen3-logit":
-                self._load_qwen3(device)
-            else:
-                self.model = CrossEncoder(self.model_name, device=device, trust_remote_code=True,
-                                          revision=self.revision)
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-            os.environ.pop("TRANSFORMERS_VERBOSITY", None)
+        if self._backend == "qwen3-logit":
+            self._load_qwen3(device)
+        else:
+            self.model = CrossEncoder(self.model_name, device=device, trust_remote_code=True,
+                                      revision=self.revision)
         logger.info("Reranker loaded.")
 
     def _load_qwen3(self, device: str):
@@ -149,8 +135,7 @@ class Reranker:
                 _forward(idx)
             except torch.cuda.OutOfMemoryError:
                 logger.warning(f"Reranker OOM at batch={len(idx)}; retrying item-at-a-time")
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                empty_cuda_cache()
                 for j in idx:
                     _forward([j])
         return scores
@@ -171,11 +156,10 @@ class Reranker:
             "enabled": self.enabled,
         }
 
-    def rerank(self, query: str, documents: list[str], top_k: int | None = None,
+    def rerank(self, query: str, documents: list[str], top_k: int,
                headings: list[str] | None = None) -> list[tuple[int, float]]:
         if not self.enabled or not documents:
-            return [(i, 0.0) for i in range(min(top_k or self.default_top_k, len(documents)))]
-        k = top_k or self.default_top_k
+            return [(i, 0.0) for i in range(min(top_k, len(documents)))]
         if self.heading_inject and headings:
             texts = [f"## {h}\n{d}" if h and h != "(no heading)" else d
                      for d, h in zip(documents, headings)]
@@ -188,4 +172,4 @@ class Reranker:
             with torch.inference_mode():
                 scores = self.model.predict(pairs, show_progress_bar=False)
         indexed = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
-        return indexed[:k]
+        return indexed[:top_k]

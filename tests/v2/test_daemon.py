@@ -233,8 +233,8 @@ def test_the_queue_stays_attached_and_rejects_after_shutdown(cfg, store, tmp_pat
 
 def test_rest_never_raises_across_the_transport(cfg, store, tmp_path, monkeypatch):
     """Handlers only translated TypeError/ValueError/QueueStopped,
-    so the MOST LIKELY production failure — `RuntimeError: embedder unavailable:
-    ...; retry in 873s` during the models backoff — became a bare 500 that the
+    so the MOST LIKELY production failure — a `ModelUnavailable`, on the failed
+    load and during the backoff after it — became a bare 500 that the
     CLI then reported as "could not reach the daemon".
 
     raise_server_exceptions=False: Starlette's ServerErrorMiddleware sends the
@@ -244,15 +244,17 @@ def test_rest_never_raises_across_the_transport(cfg, store, tmp_path, monkeypatc
     d = fake_daemon(cfg, store, tmp_path)
     with held(d), TestClient(d.build(), base_url=BASE, raise_server_exceptions=False) as c:
         d.mutations.run("drain", lambda: None, timeout=10)
-        monkeypatch.setattr(d.app, "search", _raises(RuntimeError("embedder unavailable: boom; retry in 9s")))
-        r = c.post("/search", json={"query": "x"})
-        assert r.status_code == 503
-        assert "unavailable" in r.json()["error"] and r.json()["guidance"]
+        for error in ("weights missing", "embedder unavailable: weights missing; retry in 9s"):
+            monkeypatch.setattr(d.app, "search", _raises(ModelUnavailable(error)))
+            r = c.post("/search", json={"query": "x"})
+            assert r.status_code == 503
+            assert r.json()["error"] == error and r.json()["guidance"]
 
-        monkeypatch.setattr(d.app, "search", _raises(RuntimeError("kaboom")))
+        # The type decides, not a word in somebody else's message.
+        monkeypatch.setattr(d.app, "search", _raises(RuntimeError("kaboom: disk unavailable")))
         r = c.post("/search", json={"query": "x"})
         assert r.status_code == 500
-        assert r.json()["error"] == "kaboom" and r.json()["guidance"]
+        assert r.json()["error"] == "kaboom: disk unavailable" and r.json()["guidance"]
 
         # A stale index is a 409: the request was fine and the server is
         # healthy, but its state conflicts with the configured settings and the

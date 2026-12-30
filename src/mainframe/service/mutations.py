@@ -127,10 +127,7 @@ class MutationQueue:
             except BaseException as e:  # noqa: BLE001 — a job must never kill the writer
                 logger.warning(f"job {name} failed: {e}")
                 if self.events is not None:
-                    try:
-                        self.events.emit("job.failed", name=name, error=str(e))
-                    except Exception:
-                        pass
+                    self.events.emit("job.failed", name=name, error=str(e))
                 fut.set_exception(e)
             finally:
                 self.running = None

@@ -289,7 +289,7 @@ def capture_segment(config: dict, event: dict, now: datetime | None = None) -> d
     if any(fnmatchcase(project, g) for g in cap.get("exclude_projects") or []):
         return dict(out, reason="excluded project")
     parsed, bounded = loaded or read()
-    out["session_id"] = sid8 = sid8 or parsed["session_id"][:8]
+    out["session_id"] = sid8 = sid8 or short_id(parsed["session_id"])
     title, body = extract(parsed)
     bar = 2 if event.get("reason") == "prompt_input_exit" else int(cap["min_prompts"])
     if not bounded and parsed["prompts"] < bar and not parsed["tool_uses"]:

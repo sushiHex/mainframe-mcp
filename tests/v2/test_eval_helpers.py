@@ -19,6 +19,16 @@ def test_rebuild_index_is_deterministic(cfg, store, fake_embedder, tmp_path):
     assert sorted(store.ledger()) == sorted(f.path for f in files)
 
 
+def test_rebuild_index_skips_a_file_that_vanished_since_it_was_listed(cfg, store, fake_embedder, tmp_path):
+    ev = load_script("eval_evaluate", "eval/evaluate.py")
+    docs = tmp_path / "repos" / "p" / "docs"
+    files = [LaneFile(canonical(write_md(docs / f"{n}.md", f"# {n}\n\ntext {n} qwen.\n")), "knowledge", "p")
+             for n in ("a", "b")]
+    (docs / "a.md").unlink()
+    assert ev.rebuild_index(store, fake_embedder, files, cfg["chunker"]) == 1
+    assert list(store.ledger()) == [files[1].path]
+
+
 def test_rebuild_index_honors_the_chunk_cfg_it_is_given(cfg, store, fake_embedder, tmp_path):
     """rebuild_index must chunk with whatever chunk_cfg the caller passes it —
     not a module-level default the caller silently ignored."""

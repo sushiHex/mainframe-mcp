@@ -15,7 +15,7 @@ from pathlib import Path
 from mainframe.config import load_config
 from mainframe.distill import MODELS
 from mainframe.memory.capture import KINDS
-from mainframe.service.discovery import (LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, auth_headers, base_url, lock_path,
+from mainframe.service.discovery import (LOCK_HELD_EXIT, SUPERVISOR_PID_ENV, base_url, http_client, lock_path,
                                          probe, read_discovery)
 
 DOWN_EXIT = 2
@@ -60,8 +60,7 @@ class DaemonClient:
     @property
     def http(self):
         if self._http is None:
-            import httpx
-            self._http = httpx.Client(timeout=600, headers=auth_headers(self.config))
+            self._http = http_client(self.config)
         return self._http
 
     def alive(self) -> bool:

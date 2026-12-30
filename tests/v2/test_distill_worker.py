@@ -684,9 +684,9 @@ def test_an_event_failure_never_reruns_a_step(tmp_path, cfg, monkeypatch):
     env.d.run_round()
     write(env, "alpha", SIDS[0], texts("AAA", 1))
 
-    def down(*a, **kw):
+    def down():
         raise OSError("events.db locked")
-    monkeypatch.setattr(env.events, "emit", down)
+    monkeypatch.setattr(env.events, "_connect", down)
     assert env.d.run_round() is True
     assert env.d.run_round() is False
     assert meta(env, SIDS[0])["steps"] == 1 and len(env.model.attempts) == 2

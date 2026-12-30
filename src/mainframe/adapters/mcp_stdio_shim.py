@@ -6,7 +6,7 @@ import json
 import sys
 
 from mainframe.config import load_config
-from mainframe.service.discovery import auth_headers, base_url, probe
+from mainframe.service.discovery import auth_headers, base_url, http_client, probe
 
 _HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 # ASCII: this line reaches a host's log, often through cp1252 on Windows.
@@ -78,7 +78,7 @@ def make_post(config, http=None):
 
     Args:
         config: Mainframe config dict
-        http: Optional fake HTTP client for testing (default: httpx.Client)
+        http: Optional fake HTTP client for testing (default: `discovery.http_client`)
 
     Returns:
         A callable that POSTs to the daemon's /mcp endpoint, or raises
@@ -91,8 +91,7 @@ def make_post(config, http=None):
     def _http():
         nonlocal http
         if http is None:
-            import httpx
-            http = httpx.Client(timeout=600)
+            http = http_client(config)
         return http
 
     def _discover():

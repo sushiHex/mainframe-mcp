@@ -99,7 +99,6 @@ def test_cross_encoder_receives_requested_revision(monkeypatch):
     monkeypatch.setattr(module, "CrossEncoder", CrossEncoder)
     monkeypatch.setattr(module.torch.cuda, "is_available", lambda: False)
     config = {"reranker": {"model": "example/cross", "revision": REVISION,
-                             "backend": "cross-encoder", "enabled": True},
-              "search": {"rerank_top_k": 3}}
+                             "backend": "cross-encoder", "enabled": True}}
     module.Reranker(config)
     assert calls["kwargs"]["revision"] == REVISION

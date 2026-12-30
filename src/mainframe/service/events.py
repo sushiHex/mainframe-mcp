@@ -4,9 +4,12 @@ connection per call keeps it thread-safe and crash-only."""
 
 import contextlib
 import json
+import logging
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 EVENTS_DB = "events.db"      # in the state directory; the daemon, the hooks and the validator share it
 
@@ -40,12 +43,17 @@ class EventStore:
         finally:
             con.close()
 
-    def emit(self, kind: str, project=None, path=None, **detail) -> int:
-        payload = json.dumps(detail, default=str, ensure_ascii=False)
-        with self._connect() as con:
-            cur = con.execute("INSERT INTO events(ts, kind, project, path, detail) VALUES (?,?,?,?,?)",
-                              (datetime.now().isoformat(timespec="seconds"), kind, project, path, payload))
-            return int(cur.lastrowid)
+    def emit(self, kind: str, project=None, path=None, **detail) -> None:
+        """Record an event, or log that it could not be recorded. Never raises:
+        an event says that work was done, so a locked database or a full disk
+        must not make the caller report that work as failed, or drop it."""
+        try:
+            payload = json.dumps(detail, default=str, ensure_ascii=False)
+            with self._connect() as con:
+                con.execute("INSERT INTO events(ts, kind, project, path, detail) VALUES (?,?,?,?,?)",
+                            (datetime.now().isoformat(timespec="seconds"), kind, project, path, payload))
+        except Exception as e:
+            logger.warning("event %s not recorded: %s: %s", kind, type(e).__name__, e)
 
     def recent(self, n: int = 20, kind=None) -> list:
         q, args = "SELECT id, ts, kind, project, path, detail FROM events", ()

@@ -26,8 +26,7 @@ def test_qwen_defaults_to_bf16_and_reports_score_contract(monkeypatch):
     monkeypatch.setattr(rr.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(rr.Reranker, "_load_qwen3",
                         lambda self, device: setattr(self, "_precision", "bf16"))
-    r = rr.Reranker({"reranker": {"model": "Qwen/Qwen3-Reranker-0.6B", "enabled": True},
-                     "search": {"rerank_top_k": 3}})
+    r = rr.Reranker({"reranker": {"model": "Qwen/Qwen3-Reranker-0.6B", "enabled": True}})
     assert r.quantize is False
     assert r.instruction == rr._QWEN3_DEFAULT_INSTRUCTION
     assert r.info["score_type"] == "conditional-yes-probability"
@@ -89,7 +88,7 @@ def test_category_machinery_is_gone():
 
 
 def test_disabled_reranker_keeps_candidate_order():
-    cfg = {"reranker": {"model": "x", "enabled": False}, "search": {"rerank_top_k": 3}}
+    cfg = {"reranker": {"model": "x", "enabled": False}}
     r = rr.Reranker(cfg)
     assert r.rerank("q", ["a", "b", "c", "d"], top_k=2) == [(0, 0.0), (1, 0.0)]
     assert r.info["backend"] == "disabled"
@@ -103,8 +102,7 @@ def test_none_instruction_falls_back_to_the_model_card_default(monkeypatch):
     monkeypatch.setattr(rr, "CrossEncoder", FakeCrossEncoder)
     monkeypatch.setattr(rr.torch.cuda, "is_available", lambda: False)
     cfg = {"reranker": {"model": "example/cross", "backend": "cross-encoder",
-                         "enabled": True, "instruction": None},
-           "search": {"rerank_top_k": 3}}
+                         "enabled": True, "instruction": None}}
     r = rr.Reranker(cfg)
     assert r.instruction == rr._QWEN3_DEFAULT_INSTRUCTION
 
@@ -118,7 +116,6 @@ def test_configured_instruction_replaces_the_default(monkeypatch):
     monkeypatch.setattr(rr.torch.cuda, "is_available", lambda: False)
     custom = "Given a legal contract clause, retrieve the passage that defines it"
     cfg = {"reranker": {"model": "example/cross", "backend": "cross-encoder",
-                         "enabled": True, "instruction": custom},
-           "search": {"rerank_top_k": 3}}
+                         "enabled": True, "instruction": custom}}
     r = rr.Reranker(cfg)
     assert r.instruction == custom

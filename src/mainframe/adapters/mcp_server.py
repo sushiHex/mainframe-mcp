@@ -18,6 +18,7 @@ from starlette.routing import Mount
 
 from mainframe import __version__
 from mainframe.app import JOBS
+from mainframe.core.models import ModelUnavailable
 from mainframe.core.store import IndexStaleError
 
 logger = logging.getLogger(__name__)
@@ -32,11 +33,11 @@ def describe_failure(exc: Exception) -> tuple[int, dict]:
 
     A stale index is a 409: the request was well formed and the server is
     healthy, but its state conflicts with the settings now configured, and the
-    remedy is a specific operator action. A model still in its load backoff
-    says "unavailable" and is a 503 (retry later); everything else is a 500."""
+    remedy is a specific operator action. A model that cannot be loaded now is
+    a 503 (retry later); everything else is a 500."""
     if isinstance(exc, IndexStaleError):
         return 409, {"error": str(exc), "guidance": "`mainframe down`, then `mainframe rebuild`"}
-    status = 503 if "unavailable" in str(exc).lower() else 500
+    status = 503 if isinstance(exc, ModelUnavailable) else 500
     return status, {"error": str(exc), "guidance": "check `mainframe status` and daemon.log"}
 
 
@@ -231,9 +232,8 @@ def mount(full: MCPServer, ro: MCPServer, extra_routes=None, on_startup=None, on
     routes = list(extra_routes or []) + [Mount("/mcp/ro", app=ro_app), Mount("/mcp", app=full_app)]
     # Translate failures at the transport boundary. The REST handlers
     # translate the errors they expect; this catches everything else — above
-    # all `RuntimeError: <role> unavailable: ...; retry in Ns` from the model
-    # backoff, which is the most likely 500 in production and which the CLI
-    # would otherwise report as "could not reach the daemon". Starlette runs
+    # all `ModelUnavailable`, the most likely failure in production, which the
+    # CLI would otherwise report as "could not reach the daemon". Starlette runs
     # this from ServerErrorMiddleware, so the JSON goes out and the exception
     # is still re-raised for the server's own log. (The MCP mounts are already
     # safe: MCPServer turns a tool exception into an isError result.)

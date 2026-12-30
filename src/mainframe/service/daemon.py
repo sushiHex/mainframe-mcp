@@ -104,14 +104,15 @@ class Daemon:
         self.mutations = MutationQueue(app.events)
         self.invalidation = Invalidation()
         # `watch_roots` is passed as a CALLABLE so every (re)start re-enumerates
-        # it, and both predicates are pure-string lane tests: a delete or
+        # it, and every predicate judges the spelling alone: a delete or
         # the source half of a rename must be recorded even though the
         # path is already gone, and every event must be rejected before any
         # syscall. `dir_matters` keeps a directory event from flagging a
         # full rescan unless it could actually hold lane files.
         self.watcher = Watcher(app.lanes.watch_roots, self.invalidation,
                                is_relevant=app.lanes.could_belong,
-                               is_relevant_dir=app.lanes.dir_matters)
+                               is_relevant_dir=app.lanes.dir_matters,
+                               holds_documents=app.pipeline.holds_documents)
         self.scheduler = Scheduler(app, self.invalidation, self.watcher, self.mutations, self.config)
         app.mutations, app.nonce = self.mutations, self.nonce
 
@@ -150,8 +151,7 @@ class Daemon:
             # with QueueStopped, while detaching it would make a late write run
             # INLINE on a foreign thread — the opposite of what `submit`
             # guarantees. A stopped queue reports depth 0 / running None.
-            with contextlib.suppress(Exception):
-                app.events.emit("daemon.stop", pid=os.getpid(), clean=clean)
+            app.events.emit("daemon.stop", pid=os.getpid(), clean=clean)
         # The lock is held until `release()` anyway; waiting here as well keeps
         # the ORDER right — discovery must not be withdrawn while this daemon
         # can still be writing.

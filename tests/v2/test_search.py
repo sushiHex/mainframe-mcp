@@ -126,7 +126,7 @@ def test_citation_recovery_still_requires_indexed_revision(tmp_path):
 def test_empty_guidance_and_raw_scores_have_no_rank_threshold(
         cfg, store, fake_embedder, tmp_path, score):
     class RawLogitReranker:
-        enabled = True; heading_inject = False; default_top_k = 3
+        enabled = True; heading_inject = False
         def rerank(self, q, docs, top_k=None, headings=None):
             return [(i, score) for i in range(min(top_k or 3, len(docs)))]
     svc = SearchService(_models(cfg, fake_embedder, RawLogitReranker()), store, cfg)

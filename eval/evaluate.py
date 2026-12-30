@@ -31,7 +31,7 @@ from corpus_identity import v1_entries
 from details_diff import aggregates
 from mainframe.config import hf_offline_if_cached, load_config
 from mainframe.core.hashing import file_hash
-from mainframe.core.indexer import LaneFile, prepare_document, DocFailure, UNCHANGED
+from mainframe.core.indexer import LaneFile, prepare_document, DocFailure, DocRows
 from mainframe.core.paths import dir_prefix
 from mainframe.core.store import INDEX_DIRNAME, Store
 from mainframe.memory.lanes import Lanes
@@ -89,11 +89,10 @@ def rebuild_index(store, embedder, files, chunk_cfg, batch_size: int = 50) -> in
         docs = []
         for lf in files[i:i + batch_size]:
             d = prepare_document(lf, chunk_cfg, embedder.embed)
-            if d is UNCHANGED or isinstance(d, DocFailure):
-                if isinstance(d, DocFailure):
-                    print(f"  skip {d.doc_path}: {d.error}", file=sys.stderr)
-                continue
-            docs.append(d)
+            if isinstance(d, DocRows):
+                docs.append(d)
+            elif isinstance(d, DocFailure):
+                print(f"  skip {d.doc_path}: {d.error}", file=sys.stderr)
         if docs:
             written += store.upsert_batch(docs).upserted_rows
     store.optimize()
