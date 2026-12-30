@@ -17,7 +17,7 @@ def test_end_to_end_index_loop(cfg, store, tmp_path):
     with held(d), TestClient(d.build(), base_url=BASE) as c:
         d.mutations.run("drain-initial-rescan", lambda: None, timeout=10)
         f = searchable_doc(cfg)
-        d.watcher.on_event(str(f))                 # what watchdog would deliver
+        d.watcher.on_event("created", str(f))               # what watchdog would deliver
         d.scheduler.tick()                         # debounce 0 → index job submitted
         d.mutations.run("drain", lambda: None, timeout=10)
         payload = call(c, "/mcp/ro", "search", query="qwen3 reranker")
@@ -53,7 +53,7 @@ def test_delete_event_removes_the_doc_without_a_rescan(cfg, store, tmp_path, mon
         rescans = app.events.count("index.rescan")
 
         f.unlink()
-        d.watcher.on_event(str(f))                 # what watchdog delivers for a deletion
+        d.watcher.on_event("deleted", str(f))               # what watchdog delivers for a deletion
         assert d.invalidation.state(0)[0] == 1
         d.scheduler.tick()
         d.mutations.run("drain", lambda: None, timeout=10)
@@ -79,7 +79,7 @@ def test_rename_indexes_the_destination_and_drops_the_source(cfg, store, tmp_pat
 
         new = docs / "new.md"
         old.rename(new)
-        d.watcher.on_event(str(old), dest_path=str(new))
+        d.watcher.on_event("moved", str(old), str(new))
         d.scheduler.tick()
         d.mutations.run("drain", lambda: None, timeout=10)
 

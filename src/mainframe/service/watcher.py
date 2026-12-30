@@ -1,8 +1,8 @@
 """Filesystem watcher: one recursive watchdog observer per lane
 root records into an Invalidation; the scheduler drains it.
-A real ReadDirectoryChangesW overflow surfaces as a dead emitter thread (which
-`alive` detects), not as an event. An event on a root path itself signals a
-root deletion/move (FILE_ACTION_REMOVED_SELF), not overflow."""
+An event on a root path itself signals a root deletion/move
+(FILE_ACTION_REMOVED_SELF). When ReadDirectoryChangesW overflows, watchdog drops
+the batch without a word: only the periodic rescan recovers those events."""
 
 import contextlib
 import logging
@@ -13,6 +13,14 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 
 logger = logging.getLogger(__name__)
+
+# Sent for a file that was only read (inotify). The indexer reads what it is
+# told about, so acting on these would queue its next job from its last one.
+_READS = frozenset({"opened", "closed_no_write"})
+# What can change the files an enumeration finds. Not `modified`: that says a
+# child changed, and the child sends its own event. Windows also sends it when a
+# directory is LISTED after a change, so each rescan's walk asked for another.
+_DIRECTORY_CHANGES = frozenset({"created", "moved", "deleted"})
 
 
 class Invalidation:
@@ -102,8 +110,7 @@ class _Handler(FileSystemEventHandler):
         self.watcher = watcher
 
     def on_any_event(self, event):
-        self.watcher.on_event(getattr(event, "src_path", ""), getattr(event, "dest_path", None),
-                              bool(getattr(event, "is_directory", False)))
+        self.watcher.on_event(event.event_type, event.src_path, event.dest_path, event.is_directory)
 
 
 class Watcher:
@@ -130,7 +137,9 @@ class Watcher:
         self.roots = [Path(r) for r in (src() if callable(src) else src)]
         self._root_strs = {str(r) for r in self.roots}
 
-    def on_event(self, src_path, dest_path=None, is_directory: bool = False):
+    def on_event(self, kind: str, src_path, dest_path=None, is_directory: bool = False):
+        if kind in _READS or (is_directory and kind not in _DIRECTORY_CHANGES):
+            return
         try:
             src = str(src_path or "")
             dest = str(dest_path) if dest_path else ""
@@ -146,7 +155,8 @@ class Watcher:
                     self.invalidation.reconcile("directory_event")
                 return
             for p in (src, dest):
-                if p and self.is_relevant(p):
+                # Windows reports a directory that left the tree as a deleted FILE.
+                if p and (self.is_relevant(p) or (kind == "deleted" and self.is_relevant_dir(p))):
                     self.invalidation.touch(p)
         except Exception as e:
             logger.warning("watcher event failed (%s); scheduling a rescan", e)

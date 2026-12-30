@@ -1,6 +1,6 @@
 """The index loop's work unit: paths → canonical de-dup →
 resolve lanes → prepare rows → ONE merge per batch of ≤ batch_cap prepared
-files and ≤ batch_cap preidentified deletions → optimize once → events. A
+files and ≤ batch_cap preidentified deletions → optimize if due → events. A
 prepare-time vanished file can add one deletion per file, so a merged batch is
 bounded by 2 × batch_cap deletions. Thread-agnostic: the MutationQueue provides
 exclusion."""
@@ -13,9 +13,10 @@ from itertools import zip_longest
 from pathlib import Path
 
 from mainframe.core.chunker import CHUNKER_REVISION
-from mainframe.core.classify import CAPTURE_LANE, declared_kind_of
+from mainframe.core.classify import declared_kind_of
 from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, chunk_document, prepare_document
 from mainframe.core.paths import canonical, dir_prefix, doc_id
+from mainframe.core.store import optimize_due
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,10 @@ class IndexPipeline:
             if not Path(c).exists():
                 if c in ledger:
                     deleted.append(c)
+                else:
+                    # A directory moved or recycled as a whole is ONE event, and Windows
+                    # cannot say it was a directory: everything below the path is gone.
+                    deleted += [p for p in ledger if p.startswith(c + "/")]
                 self.empty_paths.discard(c)
                 continue
             lf = self.lanes.resolve(c)
@@ -220,6 +225,16 @@ class IndexPipeline:
         self.events.emit("index.rebuild", **rep.as_dict())
         return rep
 
+    def optimize(self) -> bool:
+        """Repair the indexes, compact, and report it. Emits index.missing when
+        the chunk_key index still isn't there."""
+        ok = self.store.optimize()
+        health = self.store.index_health()
+        self.events.emit("optimize.done" if ok else "optimize.failed", **health)
+        if health["rows"] > 0 and not any(list(i["columns"]) == ["chunk_key"] for i in health["indexes"]):
+            self.events.emit("index.missing", column="chunk_key")
+        return ok
+
     # ---- internals ----
 
     def _run(self, todo: list, deleted: list, kind: str, prune_skipped: bool = False,
@@ -228,8 +243,8 @@ class IndexPipeline:
         ≤batch_cap prepared-file group with its ≤batch_cap preidentified
         deletions. Prepare-time vanished files can add at most one deletion per
         prepared path, so one merge can contain up to 2 × batch_cap deletions.
-        Optimize once at the end if anything changed, emit index.missing when
-        the chunk_key index still isn't there. A mid-run upsert_batch exception
+        Optimize once at the end if the changes made one due
+        (`store.optimize_due`). A mid-run upsert_batch exception
         leaves earlier batches already committed; the in-memory ledger was
         updated only for the batches that
         actually landed, so the next call picks up where it left off — the
@@ -244,32 +259,35 @@ class IndexPipeline:
         started_at = datetime.now()
         rep = IndexRunResult()
         ledger = self._ledger_view()
-        if self.ledger_degraded:
-            # Never delete against a ledger we could not read: "absent" is
-            # indistinguishable from "unreadable".
-            rep.prune_skipped = True
-            deleted = []
-        elif prune_skipped:
-            # A root is unavailable. The caller already withheld the deletions
-            # it derived from that root; the rest (captures) stand.
-            rep.prune_skipped = True
+        rep.prune_skipped = prune_skipped or self.ledger_degraded
         todo = sorted(todo, key=lambda f: f.path)
         deleted = sorted(set(deleted))
         rep.files = len(todo)
         for chunk, dels in zip_longest(_chunks(todo, self.batch_cap), _chunks(deleted, self.batch_cap), fillvalue=[]):
             self._run_batch(chunk, dels, ledger, rep, force)
             rep.batches += 1
-        if rep.changed:
-            ok = self.store.optimize()
-            health = self.store.index_health()
-            self.events.emit("optimize.done" if ok else "optimize.failed", **health)
-            if not any(list(i["columns"]) == ["chunk_key"] for i in health["indexes"]):
-                self.events.emit("index.missing", column="chunk_key")
+        if rep.changed and optimize_due(self.store.index_health(), self.config):
+            self.optimize()
         rep.seconds = time.monotonic() - t0
         self.last_run = {"kind": kind, "at": started_at.isoformat(timespec="seconds"), **rep.as_dict()}
         if not self.ledger_degraded:
             self.doc_count = len(ledger)  # the in-memory ledger is authoritative after a run
         return rep
+
+    def _prunable(self, paths: list) -> list:
+        """The documents that may be deleted because they are not there: asked
+        once, before every write, whoever noticed the absence.
+
+        None against a ledger that could not be read ("absent" is then
+        indistinguishable from "unreadable"). Only captures while `repos_dir`
+        itself is absent: an unmounted drive must not wipe the index, and
+        captures do not live there (#79)."""
+        if self.ledger_degraded:
+            return []
+        if self.lanes.repos_dir.exists():
+            return paths
+        captures = self._capture_prefix()
+        return [p for p in paths if p.startswith(captures)]
 
     def _run_batch(self, chunk, deleted_paths, ledger, rep: IndexRunResult, force: frozenset = frozenset()):
         failed_before = len(rep.failed)
@@ -292,13 +310,7 @@ class IndexPipeline:
                                    contextualizer=ctx)
             if out is VANISHED:
                 self.empty_paths.discard(lf.path)
-                # A degraded ledger or unavailable root must never turn a
-                # transient absence into a deletion; retain the same prune
-                # guard used for deletions discovered before preparation.
-                # Captures do not live under repos_dir, so its absence never
-                # suspends their pruning (#79).
-                if (not self.ledger_degraded and lf.path in ledger
-                        and (not rep.prune_skipped or lf.lane == CAPTURE_LANE)):
+                if lf.path in ledger:
                     deleted_paths.append(lf.path)
             elif out is UNCHANGED:
                 rep.unchanged += 1
@@ -316,7 +328,9 @@ class IndexPipeline:
                 if lf.path in ledger:
                     rep.emptied += 1
                     docs.append(out)
-        deleted_paths = sorted(set(deleted_paths))
+        gone = sorted(set(deleted_paths))
+        deleted_paths = self._prunable(gone)
+        rep.prune_skipped |= len(deleted_paths) < len(gone)
         deleted_ids = [doc_id(p) for p in deleted_paths]
         upserted = 0
         if docs or deleted_ids:
@@ -331,5 +345,7 @@ class IndexPipeline:
                     ledger.pop(d.doc_path, None)
             for p in deleted_paths:
                 ledger.pop(p, None)
-        self.events.emit("index.batch", files=len(chunk), upserted_rows=upserted, deleted_docs=len(deleted_ids),
-                         failed=[f["file"] for f in rep.failed[failed_before:]])
+        failed = [f["file"] for f in rep.failed[failed_before:]]
+        if docs or deleted_ids or failed:       # a rescan is mostly batches in which nothing happened
+            self.events.emit("index.batch", files=len(chunk), upserted_rows=upserted,
+                             deleted_docs=len(deleted_ids), failed=failed)

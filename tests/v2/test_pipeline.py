@@ -60,6 +60,62 @@ def test_index_ignores_unresolvable_and_reports_failures(cfg, store, tmp_path):
     assert store.count_rows() == 0
 
 
+def test_a_directory_that_is_gone_takes_its_documents_with_it(cfg, store, tmp_path):
+    """One event names the directory and none names its files, so the path
+    stands for everything the ledger holds below it, and for nothing beside it."""
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    for name in ("old/a.md", "old/deep/b.md", "older/c.md", "d.md"):
+        write_md(docs / name, f"# {name}\n\ntext of {name}.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    assert pipe.rescan().upserted_rows == 4
+    shutil.move(str(docs / "old"), str(tmp_path / "elsewhere"))
+    assert pipe.index([str(docs / "old")]).deleted_docs == 2
+    assert sorted(Path(p).name for p in store.ledger()) == ["c.md", "d.md"]
+
+
+def test_events_from_a_root_that_is_gone_delete_nothing_but_captures(cfg, store, tmp_path):
+    """An unmounted drive or a renamed root reports its files as deleted. The
+    rescan already refused to believe it; the event path did not."""
+    pipe, cap, doc = _retractable(cfg, store, tmp_path)
+    cap.unlink()
+    shutil.rmtree(cfg["paths"]["repos_dir"])
+    for gone in (str(doc), cfg["paths"]["repos_dir"]):          # its files, or the root itself
+        rep = pipe.index([gone])
+        assert rep.prune_skipped is True and rep.deleted_docs == 0
+    assert pipe.index([str(cap)]).deleted_docs == 1
+    assert set(store.ledger()) == {canonical(doc)}
+
+
+def test_a_small_change_does_not_rewrite_the_table(cfg, store, tmp_path):
+    """An optimize costs the size of the table, not of the change. The first
+    run builds the indexes; after it, one is due once per `optimize_fragments`
+    changes, and what is not in the keyword index yet is still found."""
+    cfg["index"]["optimize_fragments"] = 4
+    docs = Path(cfg["paths"]["repos_dir"]) / "p" / "docs"
+    write_md(docs / "first.md", "# first\n\nalpha text.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    assert pipe.events.count("optimize.done") == 1
+    assert {tuple(i["columns"]) for i in store.index_health()["indexes"]} == {("text",), ("chunk_key",)}
+    for i in range(3):
+        pipe.index([str(write_md(docs / f"{i}.md", f"# {i}\n\nzanzibar{i} text.\n"))])
+    assert pipe.events.count("optimize.done") == 1
+    hits = store.table.search("zanzibar2", query_type="fts").to_list()
+    assert [Path(h["doc_path"]).name for h in hits] == ["2.md"]
+    pipe.index([str(write_md(docs / "last.md", "# last\n\nomega text.\n"))])
+    assert pipe.events.count("optimize.done") == 2 and store.index_health()["fragments"] <= 2
+
+
+def test_a_batch_in_which_nothing_happened_is_not_an_event(cfg, store, tmp_path):
+    """A rescan of 5,900 unchanged files wrote 30 of them, and pushed every
+    failure out of the recent ones."""
+    write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "a.md", "# a\n\nalpha.\n")
+    pipe = _pipe(cfg, store, tmp_path)
+    pipe.rescan()
+    pipe.rescan()
+    assert pipe.events.count("index.rescan") == 2 and pipe.events.count("index.batch") == 1
+
+
 def test_failures_are_attributed_to_their_batch(cfg, store, tmp_path, monkeypatch):
     # Three files, one failure in the MIDDLE batch — this discriminates a
     # per-batch slice (rep.failed[failed_before:]) from the full rep.failed

@@ -45,8 +45,8 @@ def test_taking_paths_leaves_a_racing_reconcile_standing():
     assert d.drain() == ("directory_event",)
 
 
-def _ev(src, dest=None, is_dir=False):
-    return SimpleNamespace(src_path=src, dest_path=dest, is_directory=is_dir)
+def _ev(src, dest="", is_dir=False, kind="created"):
+    return SimpleNamespace(event_type=kind, src_path=src, dest_path=dest, is_directory=is_dir)
 
 
 def test_watcher_schedules_real_handler_filters_and_flags_overflow(tmp_path):
@@ -94,6 +94,47 @@ def test_directory_events_are_filtered_by_is_relevant_dir(tmp_path):
     d.drain()
     handler.on_any_event(_ev(str(tmp_path), is_dir=True))          # the root itself: always
     assert d.full is True
+
+
+def _watch(root, **kw):
+    """(the Invalidation, the handler) of a started Watcher on a fake observer."""
+    d = Invalidation()
+    Watcher([root], d, is_relevant=lambda p: p.endswith(".md"), observer_factory=FakeObserver, **kw).start()
+    return d, FakeObserver.instances[-1].scheduled[0][0]
+
+
+def test_a_modified_directory_asks_for_nothing(tmp_path):
+    """It says only that a child changed, and the child sends its own event.
+    Windows also sends it for a directory that is LISTED after a change, so
+    every rescan's own walk asked for the next rescan."""
+    d, handler = _watch(tmp_path)
+    handler.on_any_event(_ev(str(tmp_path / "docs"), is_dir=True, kind="modified"))
+    handler.on_any_event(_ev(str(tmp_path), is_dir=True, kind="modified"))       # inotify: a root's child changed
+    assert d.full is False and d.take_paths() == ()
+    for kind in ("created", "moved", "deleted"):
+        handler.on_any_event(_ev(str(tmp_path / "docs"), is_dir=True, kind=kind))
+        assert d.drain() == ("directory_event",)
+
+
+def test_reading_a_document_does_not_queue_it(tmp_path):
+    """inotify reports reads, and the indexer reads what it is told about: each
+    index job queued the next one."""
+    d, handler = _watch(tmp_path)
+    for kind in ("opened", "closed_no_write"):
+        handler.on_any_event(_ev(str(tmp_path / "a.md"), kind=kind))
+    assert d.take_paths() == ()
+    handler.on_any_event(_ev(str(tmp_path / "a.md"), kind="closed"))             # closed after writing
+    assert d.take_paths() == (str(tmp_path / "a.md"),)
+
+
+def test_a_directory_that_left_the_tree_is_recorded(tmp_path):
+    """Windows reports a directory moved away or recycled as ONE deleted file,
+    with no event for anything in it."""
+    d, handler = _watch(tmp_path, is_relevant_dir=lambda p: "docs" in p)
+    handler.on_any_event(_ev(str(tmp_path / "docs" / "old"), kind="deleted"))
+    handler.on_any_event(_ev(str(tmp_path / "build" / "old"), kind="deleted"))   # not a directory that matters
+    handler.on_any_event(_ev(str(tmp_path / "docs" / "x.png"), kind="created"))
+    assert d.take_paths() == (str(tmp_path / "docs" / "old"),) and d.full is False
 
 
 def test_roots_may_be_a_callable_and_are_re_evaluated(tmp_path):

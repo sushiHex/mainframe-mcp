@@ -12,6 +12,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+from mainframe.core.store import optimize_due
+
 logger = logging.getLogger(__name__)
 
 RETRY_FLOOR_SECONDS = 60
@@ -45,13 +47,11 @@ class Snapshot:
     quiet_for: float
     last_rescan_mono: float
     full: bool                          # a full reconcile is pending in the Invalidation
-    versions: int
-    fragments: int
+    optimize_due: bool                  # `store.optimize_due`, asked once per cooldown
     queue_depth: int
     watcher_alive: bool
     last_repair_mono: float = float("-inf")
     repair_failures: int = 0
-    last_optimize_mono: float = float("-inf")
     last_rescan_failure_mono: float = float("-inf")
     rescan_failures: int = 0
 
@@ -82,12 +82,8 @@ def decide(s: Snapshot, cfg: dict) -> tuple:
     elif s.dirty_len > 0 and (s.quiet_for >= float(idx.get("debounce_seconds", 10))
                               or s.dirty_len >= int(idx.get("batch_cap", 200))):
         out.append("index")
-    # LanceDB keeps every version younger than `cleanup_minutes`, so a table
-    # sitting at 21 versions stays at 21 after a successful optimize — without
-    # a cooldown that is one optimize per tick, forever.
-    if s.versions > int(idx.get("optimize_versions", 20)) or s.fragments > int(idx.get("optimize_fragments", 10)):
-        if s.now_mono - s.last_optimize_mono >= float(idx.get("optimize_cooldown_seconds", 900)):
-            out.append("optimize")
+    if s.optimize_due:
+        out.append("optimize")
     return tuple(out)
 
 
@@ -101,7 +97,7 @@ class Scheduler:
         self.last_rescan = clock()
         self.last_tick_wall, self.last_tick_mono = wall(), clock()   # the heartbeat: every tick advances it
         self.last_repair = float("-inf")     # the FIRST repair attempt is immediate
-        self.last_optimize = float("-inf")
+        self.last_health = float("-inf")     # so is the first look at the index
         self.repair_failures = 0
         # Job completion updates these on the writer; admission failures and
         # snapshots run on the scheduler. The count and timestamp move together.
@@ -111,16 +107,30 @@ class Scheduler:
         self._stop = threading.Event()
         self._thread = None
 
+    def _optimize_due(self, now: float, queue_depth: int) -> bool:
+        """`store.optimize_due`, asked once per cooldown and of an idle writer.
+
+        The pipeline asks after every change, so what is left for the clock is
+        what time alone brings (versions that outlive the cleanup window) and
+        an optimize that failed. That one leaves its reason standing: asked
+        every tick, it would be attempted every tick, forever."""
+        cooldown = float(self.config["index"].get("optimize_cooldown_seconds", 900))
+        if queue_depth > 0 or now - self.last_health < cooldown:
+            return False
+        self.last_health = now
+        return optimize_due(self._health(), self.config)
+
     def _snapshot(self, now: float) -> Snapshot:
-        h = self._health()
+        queue_depth = int(self.mutations.depth)
+        due = self._optimize_due(now, queue_depth)
         dirty_len, quiet_for, full = self.invalidation.state(now)
         with self._rescan_lock:
             rescan_failures, last_rescan_failure = self.rescan_failures, self.last_rescan_failure
         return Snapshot(now_mono=now, dirty_len=dirty_len, quiet_for=quiet_for,
-                        last_rescan_mono=self.last_rescan, full=full, versions=int(h.get("versions", 0)),
-                        fragments=int(h.get("fragments", 0)), queue_depth=int(self.mutations.depth),
+                        last_rescan_mono=self.last_rescan, full=full, optimize_due=due,
+                        queue_depth=queue_depth,
                         watcher_alive=bool(self.watcher.alive), last_repair_mono=self.last_repair,
-                        repair_failures=self.repair_failures, last_optimize_mono=self.last_optimize,
+                        repair_failures=self.repair_failures,
                         last_rescan_failure_mono=last_rescan_failure, rescan_failures=rescan_failures)
 
     def _note_gap(self, now: float, now_wall: float):
@@ -232,10 +242,6 @@ class Scheduler:
                     logger.warning(f"rescan submit failed: {e}; giving back {cause}")
                     self._rescan_failed(reasons)
             elif a == "optimize":
-                # Stamped before the submit, like `_repair` stamps `last_repair`:
-                # a submit that fails is still an attempt, and retrying it every
-                # tick is the storm the cooldown exists for.
-                self.last_optimize = s.now_mono
                 self.app.submit("optimize", wait=False)
 
     def run(self):
