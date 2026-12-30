@@ -1,4 +1,5 @@
 import gc
+import sqlite3
 import threading
 import warnings
 
@@ -34,6 +35,21 @@ def test_survives_missing_parent_and_bad_detail(tmp_path):
     ev = EventStore(tmp_path / "nested" / "dir" / "events.db")
     ev.emit("x", obj=object())
     assert ev.recent(1)[0]["detail"]["obj"].startswith("<object")
+
+
+def test_an_event_that_cannot_be_recorded_is_logged_and_never_raises(tmp_path, monkeypatch, caplog):
+    """The caller's work is already done: a capture is on disk, a batch is
+    committed. An exception here reported both as failed, and lost a reconcile
+    the scheduler had already drained."""
+    ev = EventStore(tmp_path / "events.db")
+    ev.emit("bad.text", file="\udc80")                         # a file name that is not UTF-8
+    monkeypatch.setattr(sqlite3, "connect", _locked)
+    ev.emit("index.batch", files=3)
+    assert ["bad.text" in r.getMessage() or "index.batch" in r.getMessage() for r in caplog.records] == [True, True]
+
+
+def _locked(*a, **kw):
+    raise sqlite3.OperationalError("database is locked")
 
 
 def test_connections_are_closed(tmp_path):

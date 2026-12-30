@@ -150,8 +150,7 @@ class Daemon:
             # with QueueStopped, while detaching it would make a late write run
             # INLINE on a foreign thread — the opposite of what `submit`
             # guarantees. A stopped queue reports depth 0 / running None.
-            with contextlib.suppress(Exception):
-                app.events.emit("daemon.stop", pid=os.getpid(), clean=clean)
+            app.events.emit("daemon.stop", pid=os.getpid(), clean=clean)
         # The lock is held until `release()` anyway; waiting here as well keeps
         # the ORDER right — discovery must not be withdrawn while this daemon
         # can still be writing.

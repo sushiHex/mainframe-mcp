@@ -66,10 +66,7 @@ class Models:
 
     def _emit(self, kind: str, **detail):
         if self.events is not None:
-            try:
-                self.events.emit(kind, **detail)
-            except Exception:
-                pass
+            self.events.emit(kind, **detail)
 
     def _get(self, role: str):
         """Resolve or load a model, or raise ModelUnavailable. The caller holds `_lock`."""
