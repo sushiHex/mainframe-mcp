@@ -148,6 +148,25 @@ def test_project_from_cwd_else_adhoc_and_exclude_projects(cfg, repo, tmp_path):
     assert r == {"decision": "skip", "project": "proj", "session_id": "s3", "reason": "excluded project"}
 
 
+def test_excluded_project_transcript_is_never_read_when_the_event_has_cwd(cfg, repo, tmp_path, monkeypatch):
+    cfg["capture"]["exclude_projects"] = ["pr*"]
+
+    def boom(*a, **k):
+        raise AssertionError("the transcript of an excluded project was read")
+    monkeypatch.setattr(se, "read_transcript", boom)
+    r = se.capture_segment(cfg, event(tmp_path, REAL, str(repo), session_id="s4"), now=NOW)
+    assert r == {"decision": "skip", "project": "proj", "session_id": "s4", "reason": "excluded project"}
+
+
+def test_excluded_project_found_in_the_transcript_when_the_event_has_no_cwd(cfg, repo, tmp_path):
+    cfg["capture"]["exclude_projects"] = ["pr*"]
+    t = [dict(e, cwd=str(repo)) for e in REAL]                        # the cwd lives only in the transcript
+    ev = event(tmp_path, t, "")
+    del ev["cwd"]
+    r = se.capture_segment(cfg, ev, now=NOW)
+    assert r == {"decision": "skip", "project": "proj", "session_id": SID[:8], "reason": "excluded project"}
+
+
 def test_skips_when_the_agent_captured_this_session_itself(cfg, repo, tmp_path):
     # (a) a main-thread Mainframe capture that succeeded, with nothing after it
     call = assistant("saving", tool="mcp__mainframe__capture")
