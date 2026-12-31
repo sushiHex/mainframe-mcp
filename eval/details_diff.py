@@ -53,11 +53,6 @@ def _in_pool(record: dict):
     return pool["expected_in_pool"] if pool else None
 
 
-def _pool_rank(record: dict):
-    pool = record.get("pool")
-    return pool["expected_best_pool_rank"] if pool else None
-
-
 def _rank_key(rank):
     """Sort key where a SMALLER key is a BETTER (higher) rank; None (not
     found / not in the pool) sorts worse than any numeric rank — "null
@@ -152,11 +147,9 @@ def _passage_lost(base: dict, other: dict) -> bool:
     """True when the expected FILE stayed in the pool under both runs but
     the answer PASSAGE (a chunk of that file containing expected_text) left
     it entirely — Gap 2's `expected_text_in_pool` makes this distinguishable
-    from a plain pool-position shuffle (see `classify`'s use of
-    `rank_movement`'s text_full delta for that case). Silently False when
-    either record predates Gap 2 (no
-    `expected_text_in_pool` key) or has no pool at all (--daemon) — an
-    absent signal must not read as a confirmed answer."""
+    from a plain pool-position shuffle. Silently False when either record
+    predates Gap 2 (no `expected_text_in_pool` key) or has no pool at all
+    (--daemon) — an absent signal must not read as a confirmed answer."""
     bp, op = base.get("pool"), other.get("pool")
     if not bp or not op or "expected_text_in_pool" not in bp or "expected_text_in_pool" not in op:
         return False
@@ -168,54 +161,33 @@ def classify(base: dict, other: dict) -> str:
     """One query's before/after judgement records -> a fault class. Callers
     must have already PROVEN the two runs scored the same pool (see
     `pool_identity`/`_params_match` — `compare()`/`diff_records()` only
-    call this when that proof holds); otherwise use `classify_cross`. Rank
-    movement at every granularity comes from `rank_movement` — the ONE
-    function both this and `classify_cross` read, so the two label sets
-    cannot compute "did it get worse" differently (Round 5).
+    call this when that proof holds); otherwise use `classify_cross`. The
+    pool being identical, the expected file neither entered, left nor moved
+    within it: no label here is about that.
 
-    EMBEDDER            the expected passage fell OUT of the candidate pool
-                        between the two runs. Given a proven-identical pool
-                        this cannot legitimately happen — reaching it means
-                        the pool proof and the pool membership field
-                        disagree, which is a data problem, not a fault
-                        class, but the branch is kept rather than hidden.
-    RERANKER            still in the pool under both runs, but the reranker
-                        now ranks it worse — the top-k window moved, or (on
-                        a window tie, including both null) the FULL ranking
-                        a top-k window cannot see past did.
-    RECOVERED           the mirror of RERANKER: still in the pool under both
-                        runs, and the reranker now ranks it better, at
-                        whichever granularity `rank_movement` says moved
-                        (window, full, or the answer passage's own rank).
-    PASSAGE_LOST        the file's rank (window AND full) is unchanged, but
-                        the specific answer passage left the pool entirely
-                        (see `_passage_lost`) — the file is still there, its
-                        answer chunk is not.
+    RERANKER            the reranker now ranks the expected file worse: the
+                        top-k window moved, or (on a window tie, including
+                        both null) the FULL ranking a top-k window cannot
+                        see past did.
+    PASSAGE_LOST        the file's rank (window AND full) is unchanged, but no
+                        chunk holds the answer passage any more (see
+                        `_passage_lost`): the pool's content hash ignores
+                        whitespace, the search for the passage does not.
     PASSAGE_REORDERED   the file's rank (window AND full) is unchanged, but
                         the answer chunk's own rank (`expected_text_full_rank`)
                         got worse — the reranker now prefers a DIFFERENT
                         chunk of that same file over the one with the answer.
-    POOL_RANK           the file's rank and the answer chunk's rank are both
-                        unchanged, but WHERE the file sat in the pre-rerank
-                        pool moved — informational: the hybrid ranking
-                        shuffled without changing the outcome.
+    RECOVERED           the mirror of a worse rank: better, at whichever
+                        granularity `rank_movement` says moved.
     OTHER               anything else that still differs.
     """
-    b_in, o_in = _in_pool(base), _in_pool(other)
-    if b_in is True and o_in is False:
-        return "EMBEDDER"
-    if b_in is True and o_in is True:
-        window, full, text_full = rank_movement(base, other)
-        if window != 0:
-            return "RERANKER" if window > 0 else "RECOVERED"
-        if full != 0:
-            return "RERANKER" if full > 0 else "RECOVERED"
-        if _passage_lost(base, other):
-            return "PASSAGE_LOST"
-        if text_full != 0:
-            return "PASSAGE_REORDERED" if text_full > 0 else "RECOVERED"
-        if _pool_rank(base) != _pool_rank(other):
-            return "POOL_RANK"
+    window, full, text_full = rank_movement(base, other)
+    if moved := window or full:
+        return "RERANKER" if moved > 0 else "RECOVERED"
+    if _passage_lost(base, other):
+        return "PASSAGE_LOST"
+    if text_full:
+        return "PASSAGE_REORDERED" if text_full > 0 else "RECOVERED"
     return "OTHER"
 
 

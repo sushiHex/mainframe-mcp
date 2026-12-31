@@ -276,9 +276,11 @@ class Daemon:
             sock = self.bind()
             app = self.build()
             # No access log: `up`, `status` and every client's liveness probe
-            # poll /healthz, and each poll was a line in daemon.out.
+            # poll /healthz, and each poll was a line in daemon.out. Keep-alive
+            # well past the client's own 5 s (httpx): at uvicorn's 5 s, a stall
+            # closed a connection just as the next request arrived on it.
             self._server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="info",
-                                                         access_log=False))
+                                                         access_log=False, timeout_keep_alive=75))
             self._server.run(sockets=[sock])
         finally:
             if sock is not None:

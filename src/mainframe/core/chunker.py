@@ -15,12 +15,14 @@ DEFAULT_OVERLAP_RATIO = 0.35  # autoresearch optimized (was 0.25)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
-# Bump whenever chunk boundaries or headings change for an UNCHANGED file. The
-# fingerprint cannot carry this (upgrading must never force a rebuild), so the
-# index marker records the revision its rows were chunked under and one rescan
-# re-chunks the files whose rows differ. Revision 1 is everything before the
-# fenced-heading fix.
-CHUNKER_REVISION = 2
+# Bump whenever chunk boundaries, headings or the source type (a new
+# `PUBLISHED_KINDS` entry) change for an UNCHANGED file. The fingerprint cannot
+# carry this (upgrading must never force a rebuild), so the index marker records
+# the revision its rows were indexed under and one full rescan re-indexes the
+# files whose rows differ. Revision 1 is everything before the
+# fenced-heading fix; 3 re-checks the source types that a revision 2 index can
+# still have wrong (2.1.0 recorded 2 whether or not healing them had worked).
+CHUNKER_REVISION = 3
 
 
 @dataclass

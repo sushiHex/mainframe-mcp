@@ -664,7 +664,7 @@ def test_vanished_prepare_does_not_prune_when_root_disappears_after_enumeration(
     assert store.count_rows() == 1
 
 
-# ---- a rescan heals capture rows that predate their published kind ----
+# ---- a full rescan heals capture rows that predate their published kind, once per revision ----
 
 _DECISION = "---\ntype: decision\nproject: p\n---\n# T\n\n## Summary\n{body}\n"
 
@@ -675,13 +675,15 @@ def _kinds(store) -> dict:
 
 
 def _session_era_capture(cfg, store, tmp_path, monkeypatch, body="healme body text here."):
-    """Index a `type: decision` capture while nothing is published, so its rows say `session`."""
+    """Index a `type: decision` capture while nothing is published, so its rows say
+    `session`, as an index from before the chunker revision existed has them."""
     cap = write_md(Lanes(cfg).capture_dir("p") / "2026-01-01-000000-ab12cd34-ef56ab78.md",
                    _DECISION.format(body=body))
     with monkeypatch.context() as m:
         m.setattr("mainframe.core.classify.PUBLISHED_KINDS", frozenset())
         assert _pipe(cfg, store, tmp_path).index([str(cap)]).upserted_rows > 0
     assert _kinds(store) == {canonical(cap): {"session"}}
+    _legacy_marker(store)
     return cap
 
 
@@ -698,53 +700,24 @@ def test_a_rescan_reindexes_a_capture_whose_rows_predate_its_kind(cfg, store, tm
     assert pipe.rescan().unchanged == 1 and len(calls) == 1          # healed: nothing embeds again
 
 
-def test_session_capture_paths_lists_only_session_capture_rows(cfg, store, tmp_path, monkeypatch):
-    """Pin: no table and an emptied table answer [], a populated one only its session captures."""
-    assert store.session_capture_paths() == []
-    r = Path(cfg["paths"]["repos_dir"]) / "p"
-    doc = write_md(r / "docs" / "k.md", "# k\n\nknowledge text.\n")
-    pipe = _pipe(cfg, store, tmp_path)
-    pipe.index([str(doc)])
-    doc.write_text("   \n", encoding="utf-8")                  # rows go, the table stays
-    pipe.index([str(doc)])
-    assert store.count_rows() == 0 and store.session_capture_paths() == []
-    legacy = _session_era_capture(cfg, store, tmp_path, monkeypatch)
-    published = write_md(Lanes(cfg).capture_dir("p") / "2026-01-02-000000-ab12cd34-ef56ab79.md",
-                         _DECISION.format(body="already published body."))
-    doc.write_text("# k\n\nknowledge text again.\n", encoding="utf-8")
-    pipe.index([str(published), str(doc)])
-    assert _kinds(store)[canonical(published)] == {"decision"}
-    assert store.session_capture_paths() == [canonical(legacy)]
+def test_a_revision_2_index_heals_the_captures_its_own_release_missed(cfg, store, tmp_path, monkeypatch):
+    """2.1.0 healed the source type beside the revisioned repair and recorded
+    revision 2 even when that heal had failed, counting on its next rescan."""
+    from mainframe.core.chunker import CHUNKER_REVISION
+    cap = _session_era_capture(cfg, store, tmp_path, monkeypatch)
+    store.record_chunker_revision(2)
+    assert not _pipe(cfg, store, tmp_path).rescan().failed
+    assert _kinds(store) == {canonical(cap): {"decision"}} and store.chunker_revision() == CHUNKER_REVISION
 
 
 def test_a_watcher_run_does_not_heal(cfg, store, tmp_path, monkeypatch):
-    """Pin: only the periodic rescan reclassifies; index() trusts the ledger."""
+    """Pin: only a full rescan compares; index() trusts the ledger."""
     cap = _session_era_capture(cfg, store, tmp_path, monkeypatch)
     other = write_md(Path(cfg["paths"]["repos_dir"]) / "p" / "docs" / "o.md", "# o\n\nunrelated text.\n")
     pipe = _pipe(cfg, store, tmp_path)
     assert pipe.index([str(other)]).upserted_rows == 1
     assert pipe.index([str(cap)]).unchanged == 1
     assert _kinds(store)[canonical(cap)] == {"session"} and canonical(cap) in store.ledger()
-
-
-def test_a_failed_reclassification_scan_forces_nothing_and_prunes_on(cfg, store, tmp_path, monkeypatch):
-    cap = _session_era_capture(cfg, store, tmp_path, monkeypatch)       # a legacy `session` row set
-    r = Path(cfg["paths"]["repos_dir"]) / "p"
-    gone = write_md(r / "docs" / "gone.md", "# gone\n\nvanishing text.\n")
-    write_md(r / "docs" / "kept.md", "# kept\n\nstays put.\n")
-    pipe = _pipe(cfg, store, tmp_path)
-    with monkeypatch.context() as m:
-        m.setattr(store, "session_capture_paths", _raises_scan)
-        assert pipe.rescan().upserted_rows == 2                          # the docs; the capture is not forced
-        gone.unlink()
-        calls = _counting_embeds(m)
-        rep = pipe.rescan()
-        assert rep.prune_skipped is False and rep.deleted_docs == 1 and not rep.failed
-        assert calls == [] and _kinds(store)[canonical(cap)] == {"session"}       # forced nothing
-        assert pipe.ledger_degraded is False
-        assert set(store.ledger()) == {canonical(r / "docs" / "kept.md"), canonical(cap)}
-    rep = pipe.rescan()                                                  # scan restored: the next rescan heals
-    assert not rep.failed and _kinds(store)[canonical(cap)] == {"decision"}
 
 
 def test_a_forced_doc_that_fails_keeps_its_rows_and_heals_next_rescan(cfg, store, tmp_path, monkeypatch):
@@ -839,17 +812,6 @@ def test_a_missing_repos_dir_prunes_a_capture_that_vanished_at_prepare(cfg, stor
     rep = pipe.rescan()
     assert rep.prune_skipped is True and rep.deleted_docs == 1
     assert set(store.ledger()) == {canonical(doc)}
-
-
-def test_a_rescan_of_another_project_does_not_heal_this_projects_capture(cfg, store, tmp_path, monkeypatch):
-    """Pin: _reclassify's project prefix keeps rescan("q") from re-embedding p's capture."""
-    cap = _session_era_capture(cfg, store, tmp_path, monkeypatch)
-    calls = _counting_embeds(monkeypatch)
-    pipe = _pipe(cfg, store, tmp_path)
-    pipe.rescan("q")
-    assert calls == [] and _kinds(store) == {canonical(cap): {"session"}}
-    pipe.rescan("p")
-    assert len(calls) == 1 and _kinds(store) == {canonical(cap): {"decision"}}
 
 
 # ---- a rescan repairs chunks written by an older chunker, once per revision (#80) ----
@@ -1032,16 +994,37 @@ def test_a_doc_that_could_not_be_compared_keeps_the_revision_unrecorded_until_it
     assert store.chunker_revision() == CHUNKER_REVISION and _headings(store)[canonical(fenced)] == ["Setup"]
 
 
-def test_an_unavailable_repos_root_compares_nothing_and_records_nothing(cfg, store, tmp_path, monkeypatch):
+def test_an_unavailable_repos_root_records_nothing(cfg, store, tmp_path, monkeypatch):
     """Its rows are kept but never examined, so the revision cannot advance."""
     from mainframe.core.chunker import CHUNKER_REVISION
     fenced, _plain = _two_docs_under_the_old_chunker(cfg, store, tmp_path, monkeypatch)
-    compared = _spy_comparison(monkeypatch, store)
     pipe = _pipe(cfg, store, tmp_path)
     shutil.move(cfg["paths"]["repos_dir"], str(tmp_path / "away"))
     rep = pipe.rescan()
-    assert rep.prune_skipped is True and compared == [] and store.chunker_revision() == 1
+    assert rep.prune_skipped is True and store.chunker_revision() == 1
     shutil.move(str(tmp_path / "away"), cfg["paths"]["repos_dir"])
+    assert not pipe.rescan().failed
+    assert store.chunker_revision() == CHUNKER_REVISION and _headings(store)[canonical(fenced)] == ["Setup"]
+
+
+def test_a_root_that_was_away_only_during_the_walk_records_nothing(cfg, store, tmp_path, monkeypatch):
+    """The walk saw none of its documents, so none was compared: the root being
+    back by the time anything asks about it proves nothing about them."""
+    from mainframe.core.chunker import CHUNKER_REVISION
+    fenced, _plain = _two_docs_under_the_old_chunker(cfg, store, tmp_path, monkeypatch)
+    pipe = _pipe(cfg, store, tmp_path)
+    walk, repos, away = pipe.lanes.all_files, cfg["paths"]["repos_dir"], str(tmp_path / "away")
+
+    def walk_while_away():
+        shutil.move(repos, away)
+        try:
+            return walk()
+        finally:
+            shutil.move(away, repos)
+    with monkeypatch.context() as m:
+        m.setattr(pipe.lanes, "all_files", walk_while_away)
+        rep = pipe.rescan()
+    assert rep.deleted_docs == 0 and store.chunker_revision() == 1
     assert not pipe.rescan().failed
     assert store.chunker_revision() == CHUNKER_REVISION and _headings(store)[canonical(fenced)] == ["Setup"]
 

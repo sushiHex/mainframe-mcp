@@ -536,25 +536,14 @@ class Store:
             logger.warning(f"ledger scan failed: {e}")
             raise
 
-    def session_capture_paths(self) -> list:
-        """doc_paths of capture rows classified `session`: the candidates a
-        rescan re-reads for a published kind. RAISES on a failed scan, like
-        `ledger`."""
-        tbl = self.table
-        if tbl is None:
-            return []
-        rows = tbl.to_lance().to_table(columns=["doc_path"],
-                                       filter=f"lane = '{CAPTURE_LANE}' AND source_type = 'session'")
-        return sorted(set(rows.column("doc_path").to_pylist()))
-
     def chunk_layouts(self) -> dict:
-        """{doc_path: [(chunk_index, heading, char_start, char_end), ...]} in chunk
-        order, from ONE projected scan: what a rescan compares a fresh chunking
-        against. RAISES on a failed scan, like `ledger`."""
+        """{doc_path: [(chunk_index, heading, char_start, char_end, source_type), ...]}
+        in chunk order, from ONE projected scan: what a rescan compares today's
+        indexing against. RAISES on a failed scan, like `ledger`."""
         tbl = self.table
         if tbl is None:
             return {}
-        cols = ["doc_path", "chunk_index", "heading", "char_start", "char_end"]
+        cols = ["doc_path", "chunk_index", "heading", "char_start", "char_end", "source_type"]
         rows = tbl.to_lance().to_table(columns=cols).to_pydict()
         layouts: dict = {}
         for path, *layout in zip(*(rows[c] for c in cols)):

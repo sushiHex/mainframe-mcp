@@ -236,6 +236,16 @@ def test_on_retryable_failure_runs_on_both_paths_and_only_when_transient(cfg, st
     app.mutations.stop()
 
 
+@pytest.mark.parametrize("wait", [True, False])
+def test_a_job_the_queue_refuses_gives_back_what_it_consumed(cfg, store, tmp_path, wait):
+    app = _attach(fake_app(cfg, store, tmp_path))
+    assert app.mutations.stop(timeout=5)
+    undone = []
+    with pytest.raises(QueueStopped):
+        app.submit("index", ["C:/x.md"], wait=wait, on_retryable_failure=lambda: undone.append(1))
+    assert undone == [1]
+
+
 @pytest.mark.parametrize("mode", ["offline", "worker", "wait", "async"])
 def test_a_job_timeout_restores_work_in_every_execution_mode(cfg, store, tmp_path, monkeypatch, mode):
     app = fake_app(cfg, store, tmp_path)

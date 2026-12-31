@@ -23,7 +23,8 @@ from mainframe.core.search import SearchService
 from mainframe.core.secrets import scrub_secrets
 from mainframe.core.store import INDEX_DIRNAME, IndexStaleError, Store
 from mainframe.memory.capture import write_capture
-from mainframe.memory.lanes import Lanes, capture_id_of, safe_name
+from mainframe.memory.frontmatter import split as split_frontmatter
+from mainframe.memory.lanes import Lanes, safe_name
 from mainframe.service.events import EVENTS_DB, EventStore
 from mainframe.service.mutations import QueueStopped
 
@@ -215,7 +216,8 @@ class Mainframe:
         # repair backoff can hold for up to an hour) a capture waits out
         # `index.rescan_hours`. Acceptable — a capture is a note just written,
         # not a query anyone is blocked on — and worth one propagation path.
-        return {"file": str(path), "project": proj, "capture_id": capture_id_of(path)}
+        fields, _ = split_frontmatter(path.read_text(encoding="utf-8"))
+        return {"file": str(path), "project": proj, "capture_id": fields["capture_id"]}
 
     def maintain(self, action: str, project: str | None = None, wait: bool = True):
         """THE maintenance entry point, shared by the MCP `maintain` tool and
@@ -270,8 +272,8 @@ class Mainframe:
         like any other failure.
 
         Pass materialized arguments, since queued work consumes them on another
-        thread. Queue admission errors propagate without running completion
-        actions: no job was accepted, so the submitting caller owns recovery.
+        thread. A job the queue does not accept consumed its work all the same:
+        that is given back too, whatever the error, before it propagates.
         """
         fn = self._job(kind)
 
@@ -289,5 +291,10 @@ class Mainframe:
         q = self.mutations
         if q is None or q.is_worker_thread():
             return execute()
-        fut = q.submit(kind, execute)
+        try:
+            fut = q.submit(kind, execute)
+        except Exception:
+            if on_retryable_failure is not None:
+                on_retryable_failure()
+            raise
         return fut.result() if wait else fut

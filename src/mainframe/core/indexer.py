@@ -92,6 +92,12 @@ def chunk_document(lf: LaneFile, text: str, chunk_cfg: dict) -> tuple[list, str]
     return chunks, body
 
 
+def source_type(lf: LaneFile, text: str) -> str:
+    """`text` is the file as written: the scrub in `chunk_document` can span the
+    closing fence of a capture's frontmatter."""
+    return classify_source_type(lf.lane, lf.path, declared_kind(text))
+
+
 def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | None = None,
                      contextualizer=None):
     try:
@@ -107,8 +113,6 @@ def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | Non
     if known_hash is not None and known_hash == fh:
         return UNCHANGED
     did = doc_id(lf.path)
-    # Read from the file as written: the scrub in `chunk_document` can span the closing fence.
-    kind = declared_kind(text) if lf.lane == CAPTURE_LANE else "session"
     try:
         chunks, body = chunk_document(lf, text, chunk_cfg)
     except Exception as e:
@@ -139,10 +143,10 @@ def prepare_document(lf: LaneFile, chunk_cfg: dict, embed, known_hash: str | Non
     except OSError:
         authored_at = ""
     indexed_at = datetime.now().isoformat()
-    source_type = classify_source_type(lf.lane, lf.path, kind)
+    kind = source_type(lf, text)
     rows = [{
         "chunk_key": chunk_key(did, c.chunk_index), "doc_id": did, "doc_path": lf.path,
-        "project": lf.project, "lane": lf.lane, "source_type": source_type,
+        "project": lf.project, "lane": lf.lane, "source_type": kind,
         "file_hash": fh, "content_hash": content_hash(c.text),
         "text": c.text, "heading": c.heading, "chunk_index": c.chunk_index,
         "char_start": c.char_start, "char_end": c.char_end, "token_count": c.token_count,

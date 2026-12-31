@@ -34,16 +34,6 @@ def declared_kind(text: str) -> str:
     return kind if kind in PUBLISHED_KINDS else "session"
 
 
-def declared_kind_of(path) -> str:
-    """`declared_kind` of a file, reading only its head: KIND_HEAD characters
-    with newlines translated, as `Path.read_text` yields on the index path."""
-    try:
-        with open(path, encoding="utf-8", errors="replace", newline=None) as f:
-            return declared_kind(f.read(KIND_HEAD))
-    except OSError:
-        return "session"
-
-
 def classify_source_type(lane: str, canonical_path: str, kind: str = "session") -> str:
     if lane == CAPTURE_LANE:
         return kind if kind in PUBLISHED_KINDS else "session"

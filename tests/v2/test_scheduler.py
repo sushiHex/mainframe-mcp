@@ -6,6 +6,8 @@ requirements: work is submitted when it is due and never onto a busy writer, a
 gap in the loop eventually reconciles, a dead watcher is repaired without
 storming, cooldowns are honored, and nothing here ever touches the models.
 """
+import pytest
+
 from mainframe.app import _worth_retrying
 from mainframe.core.store import IndexStaleError
 from mainframe.service import scheduler as scheduler_mod
@@ -46,6 +48,8 @@ class RecordingApp:
     def submit(self, kind, *a, wait=True, timeout=None, on_retryable_failure=None, on_success=None):
         self.calls.append((kind, a, wait))
         if kind in self.raise_on:
+            if on_retryable_failure is not None:        # as `Mainframe.submit`: what it consumed goes back
+                on_retryable_failure()
             raise RuntimeError("stopping")
         exc = self.fails.get(kind)
         if exc is not None and on_retryable_failure is not None and _worth_retrying(exc):
@@ -448,7 +452,8 @@ def test_tick_requeues_drained_paths_when_submit_raises(cfg):
     s = _scheduler(c, RecordingApp(raise_on=("index",)), clk, wall)
     s.invalidation.touch("C:/x.md")
     s.invalidation.touch("C:/y.md")
-    _run_ticks(s, clk, wall, 1, step=15)   # past the 10 s debounce; must not raise, though the submit does
+    with pytest.raises(RuntimeError, match="stopping"):     # `run` logs it: the clock never dies of a tick
+        _run_ticks(s, clk, wall, 1, step=15)                # past the 10 s debounce
     assert sorted(s.invalidation.take_paths()) == ["C:/x.md", "C:/y.md"]
 
 
