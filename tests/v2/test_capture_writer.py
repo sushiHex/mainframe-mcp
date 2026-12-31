@@ -3,10 +3,11 @@ from datetime import datetime
 
 import pytest
 
+from mainframe.core.hashing import content_hash
 from mainframe.memory.atomic import create_exclusive
 from mainframe.memory.capture import KINDS, write_capture
 from mainframe.memory.frontmatter import split
-from mainframe.memory.lanes import ADHOC_PROJECT, Lanes, capture_id_of
+from mainframe.memory.lanes import ADHOC_PROJECT, Lanes
 
 
 def test_write_capture_layout_and_identity(cfg):
@@ -18,7 +19,7 @@ def test_write_capture_layout_and_identity(cfg):
     assert p.parent == L.capture_dir("proj") and p.name.startswith("2026-09-02-130405-abcdef12-")
     fields, body = split(p.read_text(encoding="utf-8"))
     assert fields["type"] == "session" and fields["project"] == "proj" and fields["session_id"] == "abcdef12"
-    assert fields["capture_id"] == capture_id_of(p) and p.name.endswith(f"-{fields['capture_id'][:8]}.md")
+    assert fields["capture_id"] == content_hash(body)[:16] and p.name.endswith(f"-{fields['capture_id'][:8]}.md")
     assert body.startswith("# Session 2026-09-02 — Big decision")
     assert "example-body" not in body and "example-reason" not in fields["reason"]
     assert fields["cwd"] == "C:/x/proj" and fields["git_branch"] == "main"

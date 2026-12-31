@@ -13,8 +13,8 @@ from itertools import zip_longest
 from pathlib import Path
 
 from mainframe.core.chunker import CHUNKER_REVISION
-from mainframe.core.classify import declared_kind_of
-from mainframe.core.indexer import UNCHANGED, VANISHED, DocFailure, chunk_document, prepare_document
+from mainframe.core.indexer import (UNCHANGED, VANISHED, DocFailure, chunk_document, prepare_document,
+                                    source_type)
 from mainframe.core.paths import canonical, dir_prefix, doc_id, folded
 from mainframe.core.store import optimize_due
 
@@ -41,7 +41,7 @@ class IndexRunResult:
     failed: list = field(default_factory=list)
     batches: int = 0
     seconds: float = 0.0
-    prune_skipped: bool = False    # this run deleted nothing, deliberately (see _run)
+    prune_skipped: bool = False    # an absent document was kept, or could not be told (see _prunable)
 
     @property
     def changed(self) -> bool:
@@ -149,36 +149,26 @@ class IndexPipeline:
         forever and only a full `rebuild` could reconcile them."""
         lanefiles = [lf for lf in self.lanes.all_files() if project is None or lf.project == project]
         known = self._ledger_view()
-        prune_skipped = not self.lanes.repos_dir.exists()
-        if prune_skipped:
-            # Per root: captures live under mainframe_dir, so an absent repos_dir
-            # says nothing about them and a retracted one still leaves the index.
-            logger.warning(f"rescan: repos_dir {self.lanes.repos_dir} is unavailable; skipping prune "
-                           "of its knowledge so an absent root cannot wipe the index")
-            prunable = (self._capture_prefix(project),)
-        elif project is not None:
-            # The project's captures too: a retracted one (moved into quarantine/) no longer resolves.
-            prunable = (dir_prefix(self.lanes.repos_dir / project), self._capture_prefix(project))
-        else:
-            prunable = ("",)
+        # The project's captures too: a retracted one (moved into quarantine/) no longer resolves.
+        scope = ("",) if project is None else (dir_prefix(self.lanes.repos_dir / project),
+                                               self._capture_prefix(project))
         # What the walk just found resolves; one deleted since is VANISHED in _run_batch.
         found = {lf.path for lf in lanefiles}
-        vanished = [p for p in known
-                    if p.startswith(prunable) and p not in found and self.lanes.resolve(p) is None]
+        absent = [p for p in known if p.startswith(scope) and p not in found]
         # Only a full rescan compares: it is the one run that sees every lane file.
-        # An unavailable root is not compared at all: its rows are kept but never examined.
         t_compare = time.monotonic()
         rechunk, complete = (self._rechunk_set(lanefiles, known)
-                             if project is None and not prune_skipped
-                             and self.store.chunker_revision() < CHUNKER_REVISION
+                             if project is None and self.store.chunker_revision() < CHUNKER_REVISION
                              else (frozenset(), False))
         t_compare = time.monotonic() - t_compare
-        rep = self._run(lanefiles, vanished, "rescan", prune_skipped=prune_skipped,
-                        force=self._reclassify(project) | rechunk)
+        rep = self._run(lanefiles, absent, "rescan", force=rechunk)
         rep.seconds += t_compare
         self.last_run["seconds"] = round(rep.seconds, 1)
         # Recorded only when EVERY doc was examined and every mismatch re-indexed.
-        if complete and not any(f["file"] in rechunk for f in rep.failed):
+        # One that is still indexed though the walk did not find it (its root was
+        # away) was not.
+        if (complete and found.issuperset(self._ledger_view())
+                and not any(f["file"] in rechunk for f in rep.failed)):
             self.store.record_chunker_revision(CHUNKER_REVISION)
         self.events.emit("index.rescan", project=project, **rep.as_dict())
         return rep
@@ -187,21 +177,9 @@ class IndexPipeline:
         """The path prefix of the capture lane, or of one project's captures."""
         return dir_prefix(self.lanes.captures if project is None else self.lanes.capture_dir(project))
 
-    def _reclassify(self, project: str | None) -> frozenset:
-        """Capture docs whose rows say `session` but whose file now declares a
-        published kind (indexed before the kind was published). A failed scan
-        forces nothing: the next rescan retries, and pruning is unaffected."""
-        try:
-            paths = self.store.session_capture_paths()
-        except Exception as e:
-            logger.warning(f"rescan: reclassification scan failed ({e}); nothing forced")
-            return frozenset()
-        prefix = "" if project is None else self._capture_prefix(project)
-        return frozenset(p for p in paths if p.startswith(prefix) and declared_kind_of(p) != "session")
-
     def _rechunk_set(self, lanefiles: list, known: dict) -> tuple[frozenset, bool]:
-        """(docs to force, complete): indexed docs whose stored chunk layout
-        differs from what the chunker produces today, i.e. rows written by an
+        """(docs to force, complete): indexed docs whose stored layout or source
+        type differs from what the indexer produces today, i.e. rows written by an
         older `CHUNKER_REVISION`, which the content hash cannot flag because the
         file did not change. Captures included — they share the chunker.
         `complete` is False when any doc went unexamined: the stored rows could
@@ -229,7 +207,8 @@ class IndexPipeline:
                 logger.warning(f"rescan: could not compare {lf.path} ({e}); revision stays unrecorded")
                 complete = False
                 continue
-            if [(c.chunk_index, c.heading, c.char_start, c.char_end) for c in chunks] != stored.get(lf.path, []):
+            kind = source_type(lf, text)
+            if [(c.chunk_index, c.heading, c.char_start, c.char_end, kind) for c in chunks] != stored.get(lf.path, []):
                 mismatched.add(lf.path)
         return frozenset(mismatched), complete
 
@@ -268,8 +247,7 @@ class IndexPipeline:
 
     # ---- internals ----
 
-    def _run(self, todo: list, deleted: list, kind: str, prune_skipped: bool = False,
-             force: frozenset = frozenset()) -> IndexRunResult:
+    def _run(self, todo: list, deleted: list, kind: str, force: frozenset = frozenset()) -> IndexRunResult:
         """The shared batching loop for index()/rescan(): merge each incoming
         ≤batch_cap prepared-file group with its ≤batch_cap preidentified
         deletions. Prepare-time vanished files can add at most one deletion per
@@ -290,9 +268,13 @@ class IndexPipeline:
         started_at = datetime.now()
         rep = IndexRunResult()
         ledger = self._ledger_view()
-        rep.prune_skipped = prune_skipped or self.ledger_degraded
         todo = sorted(todo, key=lambda f: f.path)
-        deleted = sorted(set(deleted))
+        gone = set(deleted)
+        deleted = sorted(self._prunable(gone))      # here too: an absent root is not probed file by file
+        rep.prune_skipped = self.ledger_degraded or len(deleted) < len(gone)
+        if len(deleted) < len(gone):
+            logger.warning(f"{kind}: repos_dir {self.lanes.repos_dir} is unavailable; "
+                           f"{len(gone) - len(deleted)} absent documents stay indexed")
         rep.files = len(todo)
         # Before anything is read: a directory can leave while its documents are
         # embedded, and its one event must not find it unknown.
@@ -308,7 +290,7 @@ class IndexPipeline:
             self.doc_count = len(ledger)  # the in-memory ledger is authoritative after a run
         return rep
 
-    def _prunable(self, paths: list) -> list:
+    def _prunable(self, paths):
         """Which of these absent documents may be deleted: asked once, before
         every write, whoever noticed the absence.
 

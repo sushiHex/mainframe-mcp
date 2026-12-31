@@ -391,18 +391,22 @@ def wait_ready(config, http, deadline) -> int:
     no config is consulted here.
 
     `warming` is the one state worth waiting on: the daemon is working toward
-    ready by itself. `ready` is 0. `idle` is 0 too - nothing loads until a
-    search, so waiting would wait forever; say so and name the key that changes
-    it. `blocked` is final (a failed load backs off for minutes; polling a
+    ready by itself. One that misses a check while its process lives still is:
+    a stall of a few seconds is not a death. `ready` is 0. `idle` is 0 too -
+    nothing loads until a search, so waiting would wait forever; say so and name
+    the key that changes it. `blocked` is final (a failed load backs off for minutes; polling a
     timeout against it would report the timeout instead of the failure and its
     remedy), so it is reported at once. A body with no `readiness` at all is a
     daemon from before the field, answering the old contract: 0."""
     while True:
         info = probe(config, http)
-        if info is None:
-            print("mainframe: daemon stopped answering while warming up", file=sys.stderr)
+        if info is not None:
+            rd = info["health"].get("readiness")
+        elif (record := read_discovery(config)) is not None and not process_exited(record["pid"]):
+            rd = {"state": "warming", "reason": "it did not answer the last check"}
+        else:
+            print("mainframe: daemon exited while warming up", file=sys.stderr)
             return 1
-        rd = info["health"].get("readiness")
         if rd is None or rd.get("state") == "ready":
             return 0
         reason = rd.get("reason")
@@ -413,7 +417,7 @@ def wait_ready(config, http, deadline) -> int:
             print(f"mainframe: daemon answering but {rd.get('state')} - {reason}", file=sys.stderr)
             return 1
         if time.monotonic() >= deadline:
-            print(f"mainframe: daemon answering but still warming ({reason}); "
+            print(f"mainframe: daemon running but still warming ({reason}); "
                   "raise `--timeout` to wait longer", file=sys.stderr)
             return 1
         time.sleep(START_POLL_SECONDS)

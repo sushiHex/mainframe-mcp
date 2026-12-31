@@ -21,25 +21,9 @@ with open(os.environ["FAKE_LOG"], "w", encoding="utf-8") as f:
     json.dump({"argv": sys.argv[1:], "marker": os.environ.get("MAINFRAME_DISTILLER"), "prompt": prompt,
                "cwd": os.getcwd(), "cwd_entries": os.listdir(".")}, f)
 mode = os.environ.get("FAKE_MODE", "ok")
-envelope = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.0123}
-if mode.startswith("cost="):
-    sys.stdout.write('{"type": "result", "subtype": "success", "is_error": false, "result": "{}", '
-                     '"total_cost_usd": ' + mode[5:] + '}')
-elif mode == "badbytes":
-    sys.stdout.flush()
-    sys.stdout.buffer.write(b'{"type": "result", "subtype": "success", "result": "\xff{}"}')
-elif mode == "ok":
-    print(json.dumps(dict(envelope, result="{\"add\": []}")))
-elif mode == "garbage":
-    print("not json")
-elif mode == "system":
-    print(json.dumps({"type": "system", "result": "diagnostic"}))
-elif mode == "empty":
-    print(json.dumps(dict(envelope, result="")))
-elif mode == "maxturns":
-    print(json.dumps(dict(envelope, subtype="error_max_turns", result="partial")))
-elif mode == "badcost":
-    print(json.dumps(dict(envelope, result="{}", total_cost_usd="n/a")))
+if mode == "ok":
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.0123,
+                      "result": "{\"add\": []}"}))
 elif mode == "slow":
     import time; time.sleep(5)
 else:
@@ -54,6 +38,17 @@ def fake(tmp_path, monkeypatch, mode="ok"):
     monkeypatch.setenv("FAKE_LOG", str(log))
     monkeypatch.setenv("FAKE_MODE", mode)
     return [sys.executable, str(script)], log
+
+
+def answer(monkeypatch, stdout: bytes) -> dict:
+    """What a call makes of a child that printed `stdout` and exited 0, with no child started."""
+    monkeypatch.setattr(runner, "_exchange", lambda *a, **kw: ("", 0, stdout))
+    return runner.claude_call("haiku", "p", command=["never-run"])
+
+
+def success(result: str = "{}", cost: str = "0.0123", subtype: str = "success") -> bytes:
+    return (f'{{"type": "result", "subtype": "{subtype}", "is_error": false, '
+            f'"total_cost_usd": {cost}, "result": "{result}"}}').encode()
 
 
 def test_the_call_is_isolated_marked_and_fed_on_stdin(tmp_path, monkeypatch):
@@ -74,30 +69,23 @@ def test_the_call_is_isolated_marked_and_fed_on_stdin(tmp_path, monkeypatch):
 
 
 def test_a_failed_call_is_a_failure_never_an_empty_success(tmp_path, monkeypatch):
-    for mode, why in (("garbage", "bad_json"), ("exit", "exit"), ("system", "not_success"),
-                      ("empty", "not_success"), ("maxturns", "not_success")):
-        command, _ = fake(tmp_path, monkeypatch, mode)
-        r = runner.claude_call("haiku", "p", command=command)
+    command, _ = fake(tmp_path, monkeypatch, "exit")
+    failed = [(runner.claude_call("haiku", "p", command=command), "exit")]
+    failed += [(answer(monkeypatch, stdout), why) for stdout, why in (
+        (b"not json", "bad_json"), (b'{"type": "system", "result": "diagnostic"}', "not_success"),
+        (success(""), "not_success"), (success("partial", subtype="error_max_turns"), "not_success"))]
+    for r, why in failed:
         assert not r["ok"] and r["error"] == why and r["text"] == ""
 
 
-def test_an_unreadable_cost_is_zero_not_a_crash(tmp_path, monkeypatch):
-    command, _ = fake(tmp_path, monkeypatch, "badcost")
-    assert runner.claude_call("haiku", "p", command=command) == {"ok": True, "text": "{}", "cost_usd": 0.0,
-                                                                  "error": ""}
+@pytest.mark.parametrize("cost", ['"n/a"', '"0.0123"', "true", "1e999", "-1", "1" + "0" * 400])
+def test_only_a_finite_non_negative_number_is_a_cost(monkeypatch, cost):
+    assert answer(monkeypatch, success(cost=cost)) == {"ok": True, "text": "{}", "cost_usd": 0.0, "error": ""}
 
 
-@pytest.mark.parametrize("cost", ['"0.0123"', "true", "1e999", "-1", "1" + "0" * 400])
-def test_only_a_finite_non_negative_number_is_a_cost(tmp_path, monkeypatch, cost):
-    command, _ = fake(tmp_path, monkeypatch, "cost=" + cost)
-    r = runner.claude_call("haiku", "p", command=command)
-    assert r["ok"] and r["cost_usd"] == 0.0
-
-
-def test_output_that_is_not_utf8_is_a_failure_not_a_crash(tmp_path, monkeypatch):
-    command, _ = fake(tmp_path, monkeypatch, "badbytes")
-    r = runner.claude_call("haiku", "p", command=command)
-    assert isinstance(r, dict) and not r["ok"] and r["error"] == "bad_json"
+def test_output_that_is_not_utf8_is_a_failure_not_a_crash(monkeypatch):
+    r = answer(monkeypatch, success().replace(b"{}", b"\xff{}"))
+    assert not r["ok"] and r["error"] == "bad_json"
 
 
 def test_the_child_runs_in_an_empty_directory_of_its_own(tmp_path, monkeypatch):

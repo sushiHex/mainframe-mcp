@@ -19,10 +19,8 @@ from pathlib import Path
 
 from mainframe.core.classify import (CAPTURE_LANE, KNOWLEDGE_DIRS, KNOWLEDGE_LANE,
                                      _ROOT_LOWER)  # _ROOT_LOWER: one shared source of case-folded root names
-from mainframe.core.hashing import content_hash
 from mainframe.core.indexer import LaneFile
 from mainframe.core.paths import canonical, folded
-from mainframe.memory.frontmatter import split
 
 logger = logging.getLogger(__name__)
 
@@ -71,24 +69,6 @@ def by_canonical_path(files: list) -> list:
     for lf in files:
         out.setdefault(lf.path, lf)      # first wins: the enumerators walk in sorted order
     return list(out.values())
-
-
-def capture_id_of(path) -> str:
-    """The stable identity of a capture: its frontmatter `capture_id`, else
-    the first 16 hex of the normalized body hash (legacy files). Frontmatter
-    always sits in the first few lines, so try a cheap 4 KB head read first —
-    only a legacy (no capture_id) file needs to pay for reading the whole body."""
-    p = Path(path)
-    with p.open("r", encoding="utf-8", errors="replace") as f:
-        head = f.read(4096)
-    head_fields, _ = split(head)
-    head_cid = head_fields.get("capture_id", "").strip()
-    if head_cid:
-        return head_cid
-    text = p.read_text(encoding="utf-8", errors="replace")
-    fields, body = split(text)
-    cid = fields.get("capture_id", "").strip()
-    return cid or content_hash(body)[:16]
 
 
 def _in_knowledge(low) -> bool:
@@ -364,8 +344,8 @@ class Lanes:
             if not d.is_dir() or not SAFE_NAME_RE.match(d.name) or _is_link(d, self._captures_real):
                 continue
             project_root = canonical(d)
-            # top level only, case-insensitive .md (POSIX glob is case-sensitive): quarantine/overflow excluded
-            for f in sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() == ".md"):
+            # top level only, `_member`'s rule for the name: quarantine/overflow excluded
+            for f in sorted(p for p in d.iterdir() if p.is_file() and p.name.lower().endswith(".md")):
                 lf = self._contained(f, project_root, CAPTURE_LANE, d.name)
                 if lf is not None:
                     out.append(lf)

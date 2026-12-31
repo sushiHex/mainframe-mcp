@@ -5,7 +5,7 @@ import pytest
 
 from mainframe.core.paths import canonical
 from mainframe.memory.frontmatter import render
-from mainframe.memory.lanes import ADHOC_PROJECT, AGENT_DIRS, Lanes, capture_id_of
+from mainframe.memory.lanes import ADHOC_PROJECT, AGENT_DIRS, Lanes
 from v2.helpers import link_dir, write_md
 
 
@@ -70,31 +70,14 @@ def test_capture_lane_layout_and_exclusions(cfg):
     assert {f.project for f in files} == {"proj", ADHOC_PROJECT}
 
 
-def test_capture_id_from_frontmatter_or_body(tmp_path):
-    a = write_md(tmp_path / "a.md", render({"capture_id": "deadbeefdeadbeef"}) + "# S\nbody\n")
-    b = write_md(tmp_path / "b.md", "# S\nbody\n")
-    assert capture_id_of(a) == "deadbeefdeadbeef"
-    assert len(capture_id_of(b)) == 16 and capture_id_of(b) == capture_id_of(write_md(tmp_path / "c.md", "# S\nbody\n"))
-
-
-def test_capture_id_resolves_from_head_without_a_full_read(tmp_path, monkeypatch):
-    # capture_id is in the frontmatter (first few lines); the body is > 100 KB.
-    # Path.read_text is monkeypatched to blow up, proving capture_id_of never
-    # needs to read past the 4 KB head to resolve it.
-    big = write_md(tmp_path / "big.md",
-                   render({"capture_id": "deadbeefdeadbeef"}) + "# S\n" + ("x" * (100 * 1024 + 1)) + "\n")
-
-    def _boom(self, *a, **kw):
-        raise AssertionError("capture_id_of should not need a full read here")
-    monkeypatch.setattr(Path, "read_text", _boom)
-    assert capture_id_of(big) == "deadbeefdeadbeef"
-    monkeypatch.undo()
-
-    # legacy (no frontmatter, so no capture_id in the head) path still falls
-    # back to a full read + hash of the body, exactly as before this change.
-    legacy = write_md(tmp_path / "legacy.md", "# S\nbody\n")
-    assert len(capture_id_of(legacy)) == 16 and capture_id_of(legacy) == \
-        capture_id_of(write_md(tmp_path / "legacy2.md", "# S\nbody\n"))
+def test_the_walk_lists_every_capture_that_resolves(cfg):
+    """One the watcher can index and no rescan sees is never reconciled."""
+    L = Lanes(cfg)
+    for name in (".md", "a.MD", "b.md", "c.txt", "md"):
+        write_md(L.capture_dir("p") / name, "# S\nbody\n")
+    listed = {f.path for f in L.capture_files()}
+    assert listed == {canonical(p) for p in L.capture_dir("p").iterdir() if L.resolve(p) is not None}
+    assert len(listed) == 3
 
 
 def test_paths_are_inside_lanes(cfg):

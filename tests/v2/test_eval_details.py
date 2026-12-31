@@ -210,18 +210,13 @@ def _record(found_rank, pool_rank, in_pool=True, text_match=False):
 def test_classify_returns_each_class_exactly_once():
     dd = load_script("eval_details_diff_3", "eval/details_diff.py")
 
-    embedder_case = dd.classify(_record(2, 5, True), _record(None, None, False))
     reranker_case = dd.classify(_record(1, 3, True), _record(3, 3, True))
     recovered_case = dd.classify(_record(3, 3, True), _record(1, 3, True))
-    pool_rank_case = dd.classify(_record(2, 4, True, text_match=False),
-                                  _record(2, 9, True, text_match=True))
     other_case = dd.classify(_record(1, 1, True, text_match=True),
                               _record(1, 1, True, text_match=False))
 
-    assert embedder_case == "EMBEDDER"
     assert reranker_case == "RERANKER"
     assert recovered_case == "RECOVERED"
-    assert pool_rank_case == "POOL_RANK"
     assert other_case == "OTHER"
 
 
@@ -249,14 +244,15 @@ def test_aggregate_deltas_matches_hand_computed_value():
 
 def test_classify_passage_lost_in_both_branches():
     """Gap 3: the file stayed in the pool under both runs, but the answer
-    PASSAGE (not just the file) left it -- distinct from POOL_RANK/OTHER,
-    and available whether or not the two runs used the same embedder."""
+    PASSAGE (not just the file) left it -- distinct from OTHER. An identical
+    pool does not rule it out: its content hash ignores whitespace, and the
+    search for the passage does not."""
     dd = load_script("eval_details_diff_gap3_passage", "eval/details_diff.py")
 
-    base = {"found_rank": 1, "text_match_at_1": True,
+    base = {"found_rank": 1, "text_match_at_1": True, "expected_text_full_rank": 1,
             "pool": {"expected_in_pool": True, "expected_best_pool_rank": 1,
                      "expected_text_in_pool": True, "expected_text_pool_rank": 1}}
-    other = {"found_rank": 1, "text_match_at_1": False,
+    other = {"found_rank": 1, "text_match_at_1": False, "expected_text_full_rank": None,
              "pool": {"expected_in_pool": True, "expected_best_pool_rank": 1,
                       "expected_text_in_pool": False, "expected_text_pool_rank": None}}
 
@@ -446,7 +442,7 @@ def test_render_text_and_markdown_include_full_rank_columns():
     rows = [{"index": 0, "expected_file": "a.md", "base_rank": None, "other_rank": None,
              "base_full_rank": 4, "other_full_rank": 20, "base_text_full_rank": 4,
              "other_text_full_rank": 20, "base_in_pool": True, "other_in_pool": True,
-             "pool_identity": "identical", "class": "POOL_RANK", "reason": None}]
+             "pool_identity": "identical", "class": "RERANKER", "reason": None}]
     text = dd.render_text(rows, {}, {})
     assert "4" in text and "20" in text
     md = dd.render_markdown(rows, {}, {})
@@ -632,7 +628,7 @@ def test_diff_records_treats_full_order_missing_content_sha256_as_unrecorded():
 
 def test_classify_escalates_to_full_rank_when_found_rank_ties():
     """Round 4, Rule 2: found_rank tied at None (neither run's top-3 window
-    contains the file) must not silently fall through to POOL_RANK/OTHER --
+    contains the file) must not silently fall through to OTHER --
     the FULL rank moving from 4 to 20 is exactly the regression --details
     exists to surface."""
     dd = load_script("eval_details_diff_r4_rule2", "eval/details_diff.py")

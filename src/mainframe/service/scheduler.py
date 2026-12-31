@@ -201,25 +201,17 @@ class Scheduler:
                 # `take_paths`, not `drain`: a reconcile the watcher recorded
                 # since the snapshot is not this tick's to consume.
                 paths = self.invalidation.take_paths()
-                try:
-                    self.app.submit("index", paths, wait=False,
-                                    on_retryable_failure=lambda: self._restore_paths(paths))
-                except Exception as e:
-                    logger.warning(f"index submit failed: {e}; giving back {len(paths)} paths")
-                    self._restore_paths(paths)
+                self.app.submit("index", paths, wait=False,
+                                on_retryable_failure=lambda: self._restore_paths(paths))
             elif a == "rescan":
                 reasons = self.invalidation.drain()
                 cause = ", ".join(reasons) or "periodic"
                 logger.info("rescan: %s", cause)
                 self.app.events.emit("daemon.reconcile", cause=cause)
                 self.last_rescan = s.now_mono
-                try:
-                    self.app.submit("rescan", wait=False,
-                                    on_retryable_failure=lambda: self._rescan_failed(reasons),
-                                    on_success=self._rescan_succeeded)
-                except Exception as e:
-                    logger.warning(f"rescan submit failed: {e}; giving back {cause}")
-                    self._rescan_failed(reasons)
+                self.app.submit("rescan", wait=False,
+                                on_retryable_failure=lambda: self._rescan_failed(reasons),
+                                on_success=self._rescan_succeeded)
             elif a == "optimize":
                 self.last_optimize = s.now_mono
                 self.app.submit("optimize", True, wait=False)       # only if due

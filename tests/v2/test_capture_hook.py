@@ -13,9 +13,10 @@ from pathlib import Path
 import pytest
 
 from mainframe.adapters import capture_hook as se, cli
+from mainframe.core.hashing import content_hash
 from mainframe.distill import CHILD_ENV
 from mainframe.memory.frontmatter import split
-from mainframe.memory.lanes import ADHOC_PROJECT, Lanes, capture_id_of
+from mainframe.memory.lanes import ADHOC_PROJECT, Lanes
 from mainframe.service.events import EventStore
 
 SID = "0123456789abcdef-session"
@@ -85,7 +86,7 @@ def test_real_session_is_written_in_v2_shape_with_hook_provenance(cfg, repo, tmp
     fields, body = split(text)
     assert fields["captured_by"] == "hook" and fields["session_id"] == "01234567"
     assert fields["reason"] == "other" and fields["git_branch"] == "main"
-    assert fields["capture_id"] == capture_id_of(path) and path.parent == Lanes(cfg).capture_dir("proj")
+    assert fields["capture_id"] == content_hash(body)[:16] and path.parent == Lanes(cfg).capture_dir("proj")
     # exactly ONE frontmatter block: the body is sections only (the v1 port nested a second one)
     assert "---" not in body and text.count("---\n") == 2
     assert body.startswith("# Session 2026-10-14 — Port the hook to v2\n\n## Summary\nTask: Port the hook")

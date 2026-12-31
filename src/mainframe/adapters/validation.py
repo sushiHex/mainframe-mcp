@@ -67,12 +67,6 @@ def parse_clients(text):
     return counts
 
 
-def independent_client(client):
-    """A peer connection of its own, so clients never share a socket or a pool."""
-    return httpx.Client(base_url=client.base_url, headers=dict(client.headers), timeout=client.timeout,
-                        trust_env=False)
-
-
 def percentile(samples, fraction):
     ordered = sorted(samples)
     return ordered[math.ceil(len(ordered) * fraction) - 1] if ordered else None
@@ -183,7 +177,10 @@ class ValidationRun:
         self.config = deep_copy(config)
         self.duration, self.timeout = duration, timeout
         self.clients, self.load_seconds = sorted(set(clients)), load_seconds   # ascending, like a room filling
-        self.session_factory, self.peer_factory = session_factory, independent_client
+        self.session_factory = session_factory
+        # A peer connection of its own, so clients never share a socket or a pool.
+        self.peer_factory = lambda client: discovery.http_client(
+            self.config, timeout=client.timeout, base_url=client.base_url)
         self.client, self.daemon_pid = None, None
         self.health_times, self.health_errors = [], []
         self.report = {"schema_version": 2, "status": "running", "version": __version__,

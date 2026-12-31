@@ -271,6 +271,40 @@ def test_up_already_running_still_waits_for_readiness(cfg, capsys, monkeypatch):
     assert state["readiness"] == [_READY]
 
 
+def _answers(*readiness):
+    """A daemon's successive /healthz answers; None is one it misses."""
+    left = list(readiness)
+
+    def body(_):
+        rd = left.pop(0) if len(left) > 1 else left[0]
+        return {"ok": rd is not None, "nonce": "n", "readiness": rd}
+    return FakeHTTP({("GET", "/healthz"): body})
+
+
+def test_up_outwaits_a_daemon_that_misses_a_check(cfg, capsys, monkeypatch):
+    """Loading a model can hold the process for seconds: silent is not gone."""
+    monkeypatch.setattr(cli, "START_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(cli, "process_exited", lambda pid: False)
+    write_discovery(cfg, 1234, "n")
+    http = _answers(_WARMING, _WARMING, None, None, _WARMING, _READY)
+    assert cli.main(["up"], config=cfg, http=http, runner=_no_schtasks, spawn=_never_spawn) == 0
+    assert len(http.calls) == 6 and capsys.readouterr().err == ""
+
+    http = _answers(_WARMING, None)                 # it never answers again
+    assert cli.main(["up", "--timeout", "0"], config=cfg, http=http, runner=_no_schtasks, spawn=_never_spawn) == 1
+    err = capsys.readouterr().err
+    assert "still warming" in err and "did not answer" in err and err.isascii(), err
+
+
+def test_up_reports_a_daemon_that_died_while_warming_at_once(cfg, capsys):
+    write_discovery(cfg, 1234, "n")
+    http = _answers(_WARMING, _WARMING, None)       # and its process has exited (see the fixture above)
+    assert cli.main(["up", "--timeout", "1000"], config=cfg, http=http, runner=_no_schtasks, spawn=_never_spawn) == 1
+    assert len(http.calls) == 3
+    err = capsys.readouterr().err
+    assert "exited while warming up" in err and err.isascii(), err
+
+
 def test_up_names_the_phase_at_timeout(cfg, capsys):
     write_discovery(cfg, 1234, "n")
     state = {"up": True, "readiness": _WARMING}

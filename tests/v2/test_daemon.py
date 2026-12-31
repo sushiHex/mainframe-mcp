@@ -458,6 +458,18 @@ def test_serve_failure_after_bind_removes_discovery(cfg, store, tmp_path, monkey
     other.release()
 
 
+def test_the_server_keeps_an_idle_connection_longer_than_a_client_does(cfg, store, tmp_path, monkeypatch):
+    """Else a stalled daemon closes one as the next request arrives on it, and
+    a client reads that as "not running"."""
+    import httpx
+    import uvicorn
+    seen = []
+    monkeypatch.setattr(Daemon, "_configure_process", lambda self: None)
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self, sockets: seen.append(self.config.timeout_keep_alive))
+    Daemon(cfg, app=fake_app(cfg, store, tmp_path), port=0).serve()
+    assert seen and seen[0] > 10 * httpx.Limits().keepalive_expiry
+
+
 def test_second_instance_cannot_take_the_lock(cfg, store, tmp_path):
     a = fake_daemon(cfg, store, tmp_path)
     assert a.acquire()

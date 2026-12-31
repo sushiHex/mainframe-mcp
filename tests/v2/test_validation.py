@@ -5,6 +5,7 @@ import sys
 import time
 import types
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -227,6 +228,15 @@ def test_nonfinite_or_nonpositive_load_seconds_is_rejected(tmp_path, cfg):
     for value in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="load_seconds"):
             ValidationRun(tmp_path / "output", cfg, clients=[1], load_seconds=value)
+
+
+def test_a_peer_has_a_connection_of_its_own_with_the_runs_token(tmp_path, cfg):
+    run = runner(tmp_path, cfg)
+    run.prepare()                                      # sets the token, after the factory was made
+    with httpx.Client(base_url="http://127.0.0.1:1234", timeout=7) as client, run.peer_factory(client) as peer:
+        assert peer is not client and peer.base_url == client.base_url and peer.timeout == client.timeout
+        assert peer.headers["Authorization"] == "Bearer " + run.config["service"]["token"]
+        assert peer.trust_env is False
 
 
 @pytest.mark.slow
